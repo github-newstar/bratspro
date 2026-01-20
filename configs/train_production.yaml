@@ -1,0 +1,238 @@
+# BraTS2023 生产环境训练配置
+# 基于实际论文经验的保守配置
+
+# ============== 训练轮数策略 ==============
+training:
+  # 最大轮数（保守设置）
+  max_epochs: 300
+
+  # 各模型的预期收敛时间
+  expected_convergence:
+    stage1_didc_only:        # 80-120 epoch
+      min_epochs: 80
+      typical_epochs: 100
+      max_epochs: 150
+
+    stage2_bimamba:          # 120-180 epoch
+      min_epochs: 120
+      typical_epochs: 150
+      max_epochs: 200
+
+    stage3_tri_oriented_agfm: # 150-220 epoch
+      min_epochs: 150
+      typical_epochs: 180
+      max_epochs: 250
+
+    drbd_3dir:               # 180-250 epoch
+      min_epochs: 180
+      typical_epochs: 220
+      max_epochs: 300
+
+    drbd_6dir:               # 200-280 epoch
+      min_epochs: 200
+      typical_epochs: 240
+      max_epochs: 350
+
+  # 早停配置
+  early_stopping:
+    patience: 30             # 复杂模型需要更多耐心
+    min_delta: 0.0005        # 更小的改善阈值
+    monitor: "val_dice_wt"
+
+    # 不同模型使用不同的patience
+    patience_by_model:
+      simple: 20             # Stage1
+      medium: 25             # Stage2
+      complex: 30            # Stage3, DRBD
+
+  # 学习率预热（帮助收敛）
+  warmup:
+    enabled: true
+    epochs: 10               # 前10个epoch线性增长
+    start_lr: 1.0e-6         # 从很小的学习率开始
+    target_lr: 1.0e-4        # 达到目标学习率
+
+# ============== 学习率调度 ==============
+optimizer:
+  type: "AdamW"
+  lr: 1.0e-4
+  weight_decay: 1.0e-5
+  betas: [0.9, 0.999]
+
+# 选项1: 余弦退火（推荐）
+scheduler:
+  type: "CosineAnnealingLR"
+  T_max: 300               # 与max_epochs一致
+  eta_min: 1.0e-6
+
+# 选项2: 余弦退火+温暖重启（更适合长时间训练）
+# scheduler:
+#   type: "CosineAnnealingWarmRestarts"
+#   T_0: 50                 # 每50个epoch重启一次
+#   T_mult: 2               # 重启间隔翻倍
+#   eta_min: 1.0e-6
+
+# 选项3: ReduceLROnPlateau（自适应）
+# scheduler:
+#   type: "ReduceLROnPlateau"
+#   mode: "max"
+#   factor: 0.5             # 学习率减半
+#   patience: 10            # 10个epoch无改善则降低
+#   min_lr: 1.0e-6
+#   threshold: 0.001        # 改善阈值
+
+# ============== 损失函数配置 ==============
+loss:
+  # Dice + CE 组合（标准配置）
+  type: "combined"
+  dice_weight: 1.0
+  ce_weight: 0.5
+
+  # 或使用 Dice + Focal（对小目标更好）
+  # type: "dice_focal"
+  # dice_weight: 1.0
+  # focal_weight: 0.3
+  # focal_gamma: 2.0
+
+# ============== 训练技巧 ==============
+training_tricks:
+  # 梯度累积（模拟更大batch size）
+  gradient_accumulation_steps: 2  # 相当于batch_size=4
+
+  # 混合精度训练（需要测试稳定性）
+  amp: false              # 暂不推荐（可能有数值问题）
+
+  # 梯度裁剪
+  clip_grad_norm: 1.0
+
+  # EMA（指数移动平均）- 平滑模型权重
+  ema:
+    enabled: true
+    decay: 0.999
+    update_every: 1        # 每个batch更新
+
+# ============== 数据增强强度 ==============
+data_augmentation:
+  # 训练前期（0-100 epoch）：强增强
+  early_phase:
+    rotation_range: 15
+    scaling_range: [0.85, 1.15]
+    flip_prob: 0.5
+    noise_std: 0.1
+    blur_prob: 0.2
+
+  # 训练后期（100+ epoch）：降低增强强度
+  late_phase:
+    rotation_range: 10
+    scaling_range: [0.9, 1.1]
+    flip_prob: 0.3
+    noise_std: 0.05
+    blur_prob: 0.1
+
+# ============== 验证与检查点 ==============
+validation:
+  interval: 5               # 每5个epoch验证一次（节省时间）
+
+  # 保存策略
+  checkpoint:
+    save_top_k: 5          # 保存最好的5个checkpoint
+    monitor: "val_dice_wt"
+    mode: "max"
+
+    # 定期保存（防止训练中断）
+    save_period: 25         # 每25个epoch保存一次
+
+# ============== 收敛判断标准 ==============
+convergence_criteria:
+  # 必须同时满足：
+  # 1. 达到最小epoch数
+  min_epochs: 100
+
+  # 2. 验证指标达标
+  target_metrics:
+    dice_wt: 0.85
+    dice_tc: 0.75
+    dice_et: 0.70
+
+  # 3. 连续N个epoch无改善
+  early_stop_patience: 30
+
+  # 4. 损失稳定（可选）
+  loss_stable:
+    enabled: false
+    window: 10
+    threshold: 0.001
+
+# ============== 监控指标 ==============
+monitoring:
+  # 每N个epoch输出一次
+  log_interval: 5
+
+  # TensorBoard
+  tensorboard: true
+
+  # 关键指标
+  key_metrics:
+    - "epoch"
+    - "train_loss"
+    - "val_loss"
+    - "val_dice_wt"
+    - "val_dice_tc"
+    - "val_dice_et"
+    - "val_dice_mean"
+    - "learning_rate"
+    - "epoch_time"
+
+# ============== 训练时间估算 ==============
+time_estimation:
+  # 基于硬件配置
+  # A100 (40GB): ~2-3 min/epoch
+  # RTX 3090 (24GB): ~3-5 min/epoch
+  # RTX 3080 (10GB): ~5-8 min/epoch
+
+  # 完整训练时间估算
+  estimated_time:
+    stage1: "5-8 hours"        # 100 epochs × 3-5 min
+    stage2: "8-12 hours"       # 150 epochs × 3-5 min
+    stage3: "12-18 hours"      # 200 epochs × 3-5 min
+    drbd_3dir: "15-20 hours"   # 250 epochs × 3-5 min
+
+# ============== 调试建议 ==============
+debugging:
+  # 快速验证流程（10 epoch）
+  quick_test:
+    enabled: false
+    max_epochs: 10
+    save_results: false
+
+  # 检查训练是否正常
+  sanity_check:
+    enabled: true
+    num_batches: 10           # 前10个batch检查
+
+# ============== 常见问题排查 ==============
+troubleshooting:
+  # 问题1: Loss不下降
+  if_loss_not_decreasing:
+    - check_learning_rate: "可能太小或太大"
+    - check_data_augmentation: "可能太强"
+    - check_gradient_flow: "可能梯度消失"
+    - solution: "尝试更大学习率或减少增强"
+
+  # 问题2: 验证Loss上升
+  if_val_loss_increasing:
+    - check_overfitting: "可能过拟合"
+    - check_regularization: "需要增加正则化"
+    - solution: "增加weight_decay或使用Dropout"
+
+  # 问题3: 训练不稳定
+  if_training_unstable:
+    - check_batch_size: "可能batch size太小"
+    - check_learning_rate: "可能学习率太大"
+    - solution: "使用梯度累积或降低学习率"
+
+  # 问题4: 收敛太慢
+  if_slow_convergence:
+    - check_model_capacity: "模型可能太小"
+    - check_data_quality: "检查预处理和增强"
+    - solution: "增加模型容量或调整学习率调度"

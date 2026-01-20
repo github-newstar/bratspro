@@ -1,0 +1,161 @@
+# BraTS2023 完整训练配置
+# 基于1251个训练样本的标准配置
+
+# ============== 数据配置 ==============
+data:
+  root_dir: "data/BraTS2023"
+  num_train_samples: 1251
+  num_val_samples: 1251  # BraTS验证集
+
+  # 数据增强 (训练时)
+  train_transforms:
+    patch_size: 128  # 或 64 (显存受限时)
+    p_augment: 0.8   # 80%概率应用增强
+
+    # 几何变换
+    rotation_range: 15      # 度
+    scaling_range: [0.9, 1.1]
+    gaussian_noise: 0.1
+    gaussian_blur: 0.2
+    brightness: 0.3
+    contrast: 0.3
+    flip_axes: [0, 1, 2]    # 三个轴都可能翻转
+
+  # 验证时不增强
+  val_transforms:
+    patch_size: 128
+    p_augment: 0.0
+
+# ============== 训练配置 ==============
+training:
+  batch_size: 2           # 3D体积大，batch size很小
+  num_epochs: 300          # 最大轮数（保守设置，实际会早停）
+  gradient_clip: 1.0       # 梯度裁剪
+
+  # 早停配置（更保守的设置）
+  early_stopping:
+    patience: 30           # 30个epoch无改善则停止（复杂模型需要更多耐心）
+    min_delta: 0.0005      # 更小的改善阈值
+    monitor: "val_dice_wt" # 监控全肿瘤Dice
+
+  # 温暖重启配置（可选，帮助收敛）
+  warmup_epochs: 10        # 前10个epoch学习率线性增长
+
+  # 学习率调度
+  optimizer:
+    type: "AdamW"
+    lr: 1.0e-4             # 初始学习率
+    weight_decay: 1.0e-5
+    betas: [0.9, 0.999]
+
+  scheduler:
+    type: "CosineAnnealingLR"
+    T_max: 100             # 与num_epochs一致
+    eta_min: 1.0e-6        # 最小学习率
+
+  # 或使用ReduceLROnPlateau
+  # scheduler:
+  #   type: "ReduceLROnPlateau"
+  #   mode: "max"
+  #   factor: 0.5
+  #   patience: 8
+  #   min_lr: 1.0e-6
+
+# ============== 损失函数配置 ==============
+loss:
+  type: "combined"
+  dice_weight: 1.0
+  ce_weight: 0.5
+  # 或使用Dice + Focal Loss
+  # dice_weight: 1.0
+  # focal_weight: 0.3
+  # gamma: 2.0
+
+# ============== 模型配置 ==============
+model:
+  type: "modular_unet3d"
+
+  # 通用配置
+  in_channels: 4          # T1, T1ce, T2, FLAIR
+  out_channels: 3         # WT, TC, ET
+  init_features: 16       # 基础特征数 (轻量化)
+
+  # ==================== 模块选择 ====================
+
+  # 配置1: Stage1 - DIDC only (最轻量)
+  # encoder_config: {type: "didc"}
+  # bottleneck_config: {type: "standard"}
+  # skip_config: {type: "direct"}
+  # decoder_config: {type: "didc"}
+  # 预期收敛: 50-70 epoch
+
+  # 配置2: Stage2 - DIDC + BiMamba
+  # encoder_config: {type: "didc"}
+  # bottleneck_config: {type: "bidirectional_mamba", d_state: 16}
+  # skip_config: {type: "direct"}
+  # decoder_config: {type: "didc"}
+  # 预期收敛: 60-80 epoch
+
+  # 配置3: Stage3 - DIDC + TriOriented + AGFM (推荐)
+  encoder_config: {type: "didc"}
+  bottleneck_config: {type: "tri_oriented_mamba", d_state: 16}
+  skip_config: {type: "agfm"}
+  decoder_config: {type: "didc"}
+  # 预期收敛: 70-90 epoch
+
+  # 配置4: DRBD-3Dir (最佳性能)
+  # encoder_config: {type: "didc"}
+  # bottleneck_config: {type: "drbd_mamba", num_directions: 3, d_state: 16}
+  # skip_config: {type: "direct"}
+  # decoder_config: {type: "didc"}
+  # 预期收敛: 80-100 epoch
+
+# ============== 验证配置 ==============
+validation:
+  interval: 1              # 每个epoch验证一次
+  metrics:
+    - "dice_wt"           # Whole Tumor
+    - "dice_tc"           # Tumor Core
+    - "dice_et"           # Enhancing Tumor
+    - "dice_mean"
+    - "hd95"              # Hausdorff距离
+
+  # 保存最佳模型
+  checkpoint:
+    monitor: "val_dice_wt"
+    mode: "max"
+    save_top_k: 3
+
+# ============== 日志配置 ==============
+logging:
+  tensorboard: true
+  log_interval: 50        # 每50个batch记录一次
+
+  # 记录指标
+  log_metrics:
+    train: ["loss", "dice_wt", "dice_tc", "dice_et", "dice_mean"]
+    val: ["loss", "dice_wt", "dice_tc", "dice_et", "dice_mean", "hd95"]
+
+# ============== 硬件配置 ==============
+hardware:
+  num_workers: 4          # DataLoader工作进程
+  pin_memory: true        # 加速数据传输
+  mixed_precision: false  # 暂不建议用AMP (可能有数值问题)
+
+  # 显存优化
+  gradient_accumulation: 1  # 梯度累积步数
+  # 如果batch_size=1，可以设置gradient_accumulation=2
+  # 相当于有效batch_size=2
+
+# ============== 训练目标 ==============
+targets:
+  # BraTS2023 竞赛基准
+  dice_wt: > 0.85         # Whole Tumor目标
+  dice_tc: > 0.75         # Tumor Core目标
+  dice_et: > 0.70         # Enhancing Tumor目标
+  dice_mean: > 0.77
+
+  # 优秀水平
+  dice_wt_excellent: > 0.90
+  dice_tc_excellent: > 0.82
+  dice_et_excellent: > 0.78

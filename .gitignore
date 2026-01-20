@@ -1,0 +1,99 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# UV
+uv.lock
+
+# Testing
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+*.ipynb
+
+# Data and experiments (too large for git)
+/data/
+/experiments/results/
+*.ckpt
+*.pth
+*.pt
+*.nii
+*.nii.gz
+
+# Logs
+/logs/
+*.log
+tensorboard/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+*~
+
+# Model files
+/models/
+/checkpoints/
+
+# Documentation
+docs/_build/
+
+# AI Tool Caches
+.claude/
+.serena/
+.ruff_cache/
+.jj/
+
+# Experiment Outputs (more specific)
+experiments/*/logs/
+experiments/*/checkpoints/
+experiments/*/runs/
+
+# WandB
+/.wandb/
+/wandb/
+# Local/Project specific
+/开题报告/
+/experiments/figures/
+/experiments/results/
+./experiments/figures

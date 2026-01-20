@@ -1,0 +1,164 @@
+# 数据增强策略配置
+# Data Augmentation Strategy Configuration
+# 基于BraTS-SSA 2025冠军论文的分割感知数据增强
+
+# ============== 预设增强策略 ==============
+# Preset Augmentation Strategies
+
+presets:
+  # 基础：仅翻转+旋转（快速实验）
+  basic:
+    description: "Basic augmentation with flip and rotation only"
+    function: "get_basic_transforms"
+    params:
+      p: 0.5  # 几何变换概率
+
+  # 标准：添加标准弹性形变
+  standard:
+    description: "Standard augmentation with elastic deformation"
+    function: "get_standard_transforms"
+    params:
+      p: 0.5
+      elastic_p: 0.3
+      elastic_alpha: 500
+      elastic_sigma: 20
+
+  # 激进：分割感知增强（推荐用于最佳性能）
+  aggressive:
+    description: "Aggressive segmentation-aware augmentation (recommended)"
+    function: "get_aggressive_transforms"
+    params:
+      p: 0.5
+      bias_field_p: 0.3
+      bias_field_coefficients: 0.1
+      tumor_alpha: 2000      # 肿瘤区域激进形变
+      brain_alpha: 500       # 正常脑组织轻微形变
+      tumor_sigma: 15        # 肿瘤形变平滑度
+      brain_sigma: 25        # 脑组织形变平滑度
+
+# ============== 训练阶段策略 ==============
+# Training Stage Strategies (Progressive Augmentation)
+
+staged:
+  # 训练前期（0-100 epoch）：强增强
+  early:
+    preset: "aggressive"
+    epochs: [0, 100]
+    description: "Strong augmentation during early training"
+
+  # 训练中期（100-200 epoch）：中等增强
+  mid:
+    preset: "standard"
+    epochs: [100, 200]
+    description: "Medium augmentation during mid training"
+
+  # 训练后期（200+ epoch）：弱增强（fine-tuning）
+  late:
+    preset: "basic"
+    epochs: [200, null]
+    description: "Light augmentation during late training"
+
+# ============== 各模块详细参数 ==============
+# Detailed Module Parameters
+
+modules:
+  # 随机翻转
+  random_flip:
+    enabled: true
+    p: 0.5
+    axes: [0, 1, 2]  # H, W, D
+
+  # 随机旋转
+  random_rotation:
+    enabled: true
+    p: 0.5
+    plane: "HW"  # 仅在HW平面旋转
+
+  # 弹性形变
+  random_elastic:
+    enabled: true
+    p: 0.3
+    alpha: 500        # 形变强度
+    sigma: 20         # 平滑度
+
+  # 偏置场（MRI强度不均匀）
+  random_bias_field:
+    enabled: true
+    p: 0.3
+    coefficients: 0.1  # 偏置场强度
+
+  # 分割感知弹性形变（核心创新）
+  label_mask_elastic:
+    enabled: true
+    # 确定性应用（p=1.0）
+    tumor_alpha: 2000   # 肿瘤区域激进形变
+    brain_alpha: 500    # 正常脑组织轻微形变
+    tumor_sigma: 15     # 肿瘤形变更局部化
+    brain_sigma: 25     # 脑组织形变更平滑
+
+# ============== 使用示例 ==============
+# Usage Examples
+
+# Python代码中使用：
+# from src.data.transforms import get_basic_transforms, get_aggressive_transforms
+#
+# # 基础增强
+# transform = get_basic_transforms(p=0.5)
+#
+# # 激进增强（推荐）
+# transform = get_aggressive_transforms(p=0.5)
+#
+# # 在Dataset中使用
+# dataset = BraTS2023Dataset(
+#     root_dir="data/BraTS2023",
+#     transform=transform,
+# )
+
+# ============== 参数调优建议 ==============
+# Parameter Tuning Recommendations
+
+tuning:
+  # 数据量小时
+  small_dataset:
+    recommendation: "使用aggressive预设"
+    reason: "最大化数据利用，提升泛化"
+
+  # 数据量大时
+  large_dataset:
+    recommendation: "使用standard预设"
+    reason: "避免过度增强"
+
+  # Mac开发验证
+  mac_development:
+    recommendation: "使用basic预设"
+    reason: "快速验证流程，节省计算时间"
+
+  # GPU完整训练
+  gpu_production:
+    recommendation: "使用staged策略"
+    reason: "渐进式增强，获得最佳性能"
+
+# ============== 参考论文参数 ==============
+# Reference Paper Parameters
+
+# 基于: "How We Won BraTS-SSA 2025: Brain Tumor Segmentation
+#         in the Sub-Saharan African Population Using
+#         Segmentation-Aware Data Augmentation and Model Ensembling"
+# arXiv:2510.03568v2
+
+paper_config:
+  # 论文使用的参数
+  label_mask_transform:
+    tumor_alpha: 2000
+    brain_alpha: 500
+    tumor_sigma: 15
+    brain_sigma: 25
+    application: "deterministic"  # 确定性应用
+
+  # 数据增强倍数（离线）
+  offline_multiplier: 5  # 每个样本生成5个增强版本
+
+  # 其他变换概率
+  flip_probability: 0.5
+  rotation_probability: 0.5
+  bias_field_probability: 0.3
