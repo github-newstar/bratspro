@@ -26,6 +26,7 @@ from pathlib import Path
 import pytorch_lightning as L
 import torch
 from torch.utils.data import DataLoader
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 
 from src.data.dataset import BraTS2023Dataset
 from src.data.transforms import get_train_transforms
@@ -146,9 +147,10 @@ def main() -> None:
 
     # ==================== 创建模型 ====================
     print(f"\n🔧 创建 MONAI SegResNet 模型...")
+    # 输出4个通道: 0=背景, 1=WT, 2=TC, 3=ET
     model = MonaiSegResNet(
         in_channels=4,
-        out_channels=3,
+        out_channels=4,
         init_filters=args.init_filters,
     )
 
@@ -183,7 +185,9 @@ def main() -> None:
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
-        pin_memory=False,  # Mac上禁用
+        pin_memory=True,  # GPU加速
+        persistent_workers=True if args.num_workers > 0 else False,
+        prefetch_factor=2,
         drop_last=True,
     )
 
@@ -201,7 +205,9 @@ def main() -> None:
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=args.num_workers,
-        pin_memory=False,
+        pin_memory=True,
+        persistent_workers=True if args.num_workers > 0 else False,
+        prefetch_factor=2,
     )
     print(f"  验证集: {len(val_dataset)} 样本")
 
@@ -225,21 +231,41 @@ def main() -> None:
 
     print(f"\n🚀 开始训练:")
     print(f"  设备: {accelerator.upper()}")
-    print(f"  预计时间: {args.max_epochs * 0.5:.1f} 分钟 (Mac MPS)")
+    print(f"  最大轮数: {args.max_epochs}")
+    print(f"  早停策略: val_dice_mean, patience=20")
     print()
+
+    # 早停回调
+    early_stop = EarlyStopping(
+        monitor="val_dice_mean",
+        patience=20,
+        mode="max",
+        verbose=True,
+        min_delta=0.001,  # 改进小于0.001不计入
+    )
+
+    # 模型检查点回调
+    checkpoint_callback = ModelCheckpoint(
+        monitor="val_dice_mean",
+        dirpath=str(checkpoint_dir),
+        filename="best_{epoch:03d}_{val_dice_mean:.4f}",
+        save_top_k=3,
+        mode="max",
+        save_last=True,
+    )
 
     trainer = L.Trainer(
         max_epochs=args.max_epochs,
         accelerator=accelerator,
         devices=devices,
-        precision="16-mixed" if accelerator in ["gpu", "mps"] else 32,
+        precision="bf16-mixed" if accelerator == "gpu" else ("16-mixed" if accelerator == "mps" else 32),
         log_every_n_steps=10,
-        val_check_interval=len(train_loader) // 2,  # 每半个epoch验证一次
+        val_check_interval=1.0,  # 每个epoch验证一次
         default_root_dir=str(exp_dir),
         logger=L.loggers.TensorBoardLogger(save_dir=str(log_dir), name=""),
-        enable_checkpointing=True,
         enable_progress_bar=True,
         enable_model_summary=True,
+        callbacks=[early_stop, checkpoint_callback],
     )
 
     # ==================== 训练 ====================

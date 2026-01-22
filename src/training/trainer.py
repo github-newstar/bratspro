@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from src.metrics.dice import DiceMetrics
+from src.metrics.hausdorff import HD95Metrics
 from src.training.losses import combined_loss
 from src.utils.checkpoint import save_checkpoint, save_best_model
 
@@ -58,6 +59,7 @@ class UNet3DLightningModule(L.LightningModule):
         # Metrics
         self.train_metrics = DiceMetrics()
         self.val_metrics = DiceMetrics()
+        self.val_hd95_metrics = HD95Metrics(spacing=(1.0, 1.0, 1.0))
 
         # Loss function
         self.loss_fn = lambda pred, target: combined_loss(pred, target, dice_weight, ce_weight)
@@ -128,6 +130,7 @@ class UNet3DLightningModule(L.LightningModule):
 
         # Compute metrics
         metrics = self.val_metrics.compute_per_region_dice(logits, labels)
+        hd95_metrics = self.val_hd95_metrics.compute_per_region_hd95(logits, labels)
 
         # Log metrics
         self.log("val_loss", loss, prog_bar=True, on_step=False, on_epoch=True, sync_dist=True)
@@ -158,6 +161,40 @@ class UNet3DLightningModule(L.LightningModule):
         self.log(
             "val_dice_mean",
             metrics["dice_mean"],
+            prog_bar=True,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+        )
+
+        # Log HD95 metrics
+        self.log(
+            "val_hd95_wt",
+            hd95_metrics["hd95_wt"],
+            prog_bar=False,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+        )
+        self.log(
+            "val_hd95_tc",
+            hd95_metrics["hd95_tc"],
+            prog_bar=False,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+        )
+        self.log(
+            "val_hd95_et",
+            hd95_metrics["hd95_et"],
+            prog_bar=False,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+        )
+        self.log(
+            "val_hd95_mean",
+            hd95_metrics["hd95_mean"],
             prog_bar=True,
             on_step=False,
             on_epoch=True,

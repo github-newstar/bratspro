@@ -16,4 +16,4 @@ Use `@/openspec/AGENTS.md` to learn:
 Keep this managed block so 'openspec update' can refresh the instructions.
 
 <!-- OPENSPEC:END -->
-在 Mac上训练时的目的总是验证流程通不通，采用少量数据集少量epoch验证
+always answer in chinese
