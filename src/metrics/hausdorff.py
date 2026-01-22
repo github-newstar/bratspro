@@ -1,58 +1,182 @@
 """
-Hausdorff Distance (HD95) for 3D Brain Tumor Segmentation
+Hausdorff Distance (HD95) for 3D Brain Tumor Segmentation using MONAI
 
 HD95 measures the 95th percentile of surface distances between
 predicted and ground truth segmentation boundaries.
+
+Uses MONAI's optimized implementation for consistent and efficient computation.
 """
 
-from typing import Dict, Optional, Tuple
+from __future__ import annotations
+
+from typing import cast
 
 import numpy as np
 import torch
-from scipy import ndimage
+from monai.metrics.hausdorff_distance import HausdorffDistanceMetric
 
 
-def _get_surface_points(mask: np.ndarray) -> np.ndarray:
-    """Extract surface voxel coordinates using morphological erosion."""
-    if mask.sum() == 0:
-        return np.array([]).reshape(0, 3)
+class HD95Metrics:
+    """
+    Computes HD95 for brain tumor segmentation (WT, TC, ET regions) using MONAI.
 
-    struct = ndimage.generate_binary_structure(3, 1)
-    eroded = ndimage.binary_erosion(mask, struct)
-    surface = mask & ~eroded
+    For sigmoid/multi-label output:
+    - Channel 0: WT (Whole Tumor)
+    - Channel 1: TC (Tumor Core)
+    - Channel 2: ET (Enhancing Tumor)
 
-    return np.array(np.where(surface)).T
+    For softmax/multi-class output:
+    - Labels are converted to binary masks for each region
+    """
 
+    def __init__(self, spacing: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> None:
+        """
+        Initialize HD95 metrics calculator.
 
-def _compute_surface_distances(
-    pred_points: np.ndarray,
-    target_points: np.ndarray,
-    spacing: Tuple[float, float, float] = (1.0, 1.0, 1.0),
-) -> np.ndarray:
-    """Compute distances from pred surface to nearest target surface point."""
-    if pred_points.shape[0] == 0 or target_points.shape[0] == 0:
-        return np.array([])
+        Args:
+            spacing: Voxel spacing in mm (default 1mm isotropic for BraTS)
+        """
+        self.spacing = spacing
+        # MONAI HausdorffDistanceMetric with 95th percentile
+        self.hd95_metric = HausdorffDistanceMetric(
+            include_background=False,
+            percentile=95,
+            directed=False,  # Symmetric HD95
+            reduction="mean",
+        )
 
-    # Apply voxel spacing
-    pred_scaled = pred_points * np.array(spacing)
-    target_scaled = target_points * np.array(spacing)
+    def compute_per_region_hd95(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+    ) -> dict[str, float]:
+        """
+        Compute HD95 for WT, TC, and ET regions.
 
-    # Use KD-tree for efficient nearest neighbor search
-    from scipy.spatial import cKDTree
+        Args:
+            pred: Predicted logits (B, 3, H, W, D) for sigmoid mode
+                  or (B, C, H, W, D) for softmax mode
+            target: Ground truth (B, 3, H, W, D) for sigmoid (multi-channel)
+                    or (B, H, W, D) for softmax (integer labels)
 
-    tree = cKDTree(target_scaled)
-    distances, _ = tree.query(pred_scaled)
+        Returns:
+            Dictionary with hd95_wt, hd95_tc, hd95_et, hd95_mean
+        """
+        # Case 1: Sigmoid / Multi-label mode
+        # pred: (B, 3, H, W, D) logits, target: (B, 3, H, W, D) binary
+        if target.dim() == 5 and target.shape[1] == 3:
+            # Apply sigmoid and threshold
+            pred_mask = (torch.sigmoid(pred) > 0.5).float()
+            target_mask = target.float()
 
-    return distances
+            # Compute HD95 for each channel (WT, TC, ET)
+            hd95_values = self._compute_hd95_per_channel(pred_mask, target_mask)
+
+            valid_values = [v for v in hd95_values if not np.isinf(v)]
+            hd95_mean = float(np.mean(valid_values)) if valid_values else float("inf")
+
+            return {
+                "hd95_wt": hd95_values[0],
+                "hd95_tc": hd95_values[1],
+                "hd95_et": hd95_values[2],
+                "hd95_mean": hd95_mean,
+            }
+
+        # Case 2: Softmax / Multi-class mode
+        # pred: (B, C, H, W, D) logits, target: (B, H, W, D) integer labels
+        if pred.dim() == 5:
+            pred_classes = pred.argmax(dim=1)
+        else:
+            pred_classes = pred
+
+        target_classes = target.long()
+
+        # Convert to binary masks for each region
+        # WT: all tumor (labels > 0)
+        wt_pred = (pred_classes > 0).float().unsqueeze(1)
+        wt_target = (target_classes > 0).float().unsqueeze(1)
+
+        # TC: tumor core (labels 1, 3)
+        tc_pred = ((pred_classes == 1) | (pred_classes == 3)).float().unsqueeze(1)
+        tc_target = ((target_classes == 1) | (target_classes == 3)).float().unsqueeze(1)
+
+        # ET: enhancing tumor (label 3)
+        et_pred = (pred_classes == 3).float().unsqueeze(1)
+        et_target = (target_classes == 3).float().unsqueeze(1)
+
+        # Stack into multi-channel format: (B, 3, H, W, D)
+        pred_mask = torch.cat([wt_pred, tc_pred, et_pred], dim=1)
+        target_mask = torch.cat([wt_target, tc_target, et_target], dim=1)
+
+        hd95_values = self._compute_hd95_per_channel(pred_mask, target_mask)
+
+        valid_values = [v for v in hd95_values if not np.isinf(v)]
+        hd95_mean = float(np.mean(valid_values)) if valid_values else float("inf")
+
+        return {
+            "hd95_wt": hd95_values[0],
+            "hd95_tc": hd95_values[1],
+            "hd95_et": hd95_values[2],
+            "hd95_mean": hd95_mean,
+        }
+
+    def _compute_hd95_per_channel(
+        self,
+        pred_mask: torch.Tensor,
+        target_mask: torch.Tensor,
+    ) -> list[float]:
+        """
+        Compute HD95 for each channel using MONAI.
+
+        Args:
+            pred_mask: (B, C, H, W, D) binary predictions
+            target_mask: (B, C, H, W, D) binary targets
+
+        Returns:
+            List of HD95 values for each channel
+        """
+        batch_size, num_channels = pred_mask.shape[:2]
+        hd95_per_channel: list[float] = []
+
+        for c in range(num_channels):
+            # Extract single channel: (B, 1, H, W, D)
+            pred_c = pred_mask[:, c : c + 1, ...]
+            target_c = target_mask[:, c : c + 1, ...]
+
+            # Add background channel for MONAI (expects one-hot format)
+            # MONAI with include_background=False will ignore channel 0
+            pred_with_bg = torch.cat([1 - pred_c, pred_c], dim=1)
+            target_with_bg = torch.cat([1 - target_c, target_c], dim=1)
+
+            try:
+                # Compute HD95 using MONAI
+                hd95_result = self.hd95_metric(pred_with_bg, target_with_bg)
+
+                if hd95_result is not None:
+                    # Cast to tensor for type safety
+                    hd95_tensor = cast(torch.Tensor, hd95_result)
+                    if not torch.isnan(hd95_tensor).any():
+                        hd95_per_channel.append(float(hd95_tensor.mean().item()))
+                    else:
+                        hd95_per_channel.append(float("inf"))
+                else:
+                    hd95_per_channel.append(float("inf"))
+            except Exception:
+                # Handle edge cases (empty masks, etc.)
+                hd95_per_channel.append(float("inf"))
+
+        return hd95_per_channel
 
 
 def compute_hd95(
     pred: np.ndarray,
     target: np.ndarray,
-    spacing: Tuple[float, float, float] = (1.0, 1.0, 1.0),
+    spacing: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> float:
     """
-    Compute 95th percentile Hausdorff Distance.
+    Compute 95th percentile Hausdorff Distance using MONAI.
+
+    Functional interface for single binary mask comparison.
 
     Args:
         pred: Binary prediction mask (H, W, D)
@@ -62,91 +186,28 @@ def compute_hd95(
     Returns:
         HD95 value in mm. Returns inf if either mask is empty.
     """
-    pred = pred.astype(bool)
-    target = target.astype(bool)
+    # Convert to torch tensors with batch and channel dims: (1, 1, H, W, D)
+    pred_tensor = torch.from_numpy(pred.astype(np.float32)).unsqueeze(0).unsqueeze(0)
+    target_tensor = torch.from_numpy(target.astype(np.float32)).unsqueeze(0).unsqueeze(0)
 
-    if pred.sum() == 0 and target.sum() == 0:
-        return 0.0
-    if pred.sum() == 0 or target.sum() == 0:
-        return float("inf")
+    # Add background channel
+    pred_with_bg = torch.cat([1 - pred_tensor, pred_tensor], dim=1)
+    target_with_bg = torch.cat([1 - target_tensor, target_tensor], dim=1)
 
-    pred_surface = _get_surface_points(pred)
-    target_surface = _get_surface_points(target)
+    metric = HausdorffDistanceMetric(
+        include_background=False,
+        percentile=95,
+        directed=False,
+        reduction="mean",
+    )
 
-    if pred_surface.shape[0] == 0 or target_surface.shape[0] == 0:
-        return float("inf")
+    try:
+        result = metric(pred_with_bg, target_with_bg)
+        if result is not None:
+            result_tensor = cast(torch.Tensor, result)
+            if not torch.isnan(result_tensor).any():
+                return float(result_tensor.item())
+    except Exception:
+        pass
 
-    # Symmetric: pred->target and target->pred
-    dist_pred_to_target = _compute_surface_distances(pred_surface, target_surface, spacing)
-    dist_target_to_pred = _compute_surface_distances(target_surface, pred_surface, spacing)
-
-    all_distances = np.concatenate([dist_pred_to_target, dist_target_to_pred])
-
-    return float(np.percentile(all_distances, 95))
-
-
-class HD95Metrics:
-    """Computes HD95 for brain tumor segmentation (WT, TC, ET regions)."""
-
-    def __init__(self, spacing: Tuple[float, float, float] = (1.0, 1.0, 1.0)) -> None:
-        self.spacing = spacing
-
-    def compute_per_region_hd95(
-        self,
-        pred: torch.Tensor,
-        target: torch.Tensor,
-    ) -> Dict[str, float]:
-        """
-        Compute HD95 for WT, TC, and ET regions.
-
-        Args:
-            pred: Predicted segmentation (B, C, H, W, D) logits or (B, H, W, D) classes
-            target: Ground truth (B, H, W, D), values 0-3
-
-        Returns:
-            Dictionary with hd95_wt, hd95_tc, hd95_et, hd95_mean
-        """
-        if pred.dim() == 5:
-            pred = pred.argmax(dim=1)
-
-        pred_np = pred.cpu().numpy()
-        target_np = target.cpu().numpy()
-
-        hd95_wt_list, hd95_tc_list, hd95_et_list = [], [], []
-
-        batch_size = pred_np.shape[0]
-        for b in range(batch_size):
-            p, t = pred_np[b], target_np[b]
-
-            # WT: all tumor (labels > 0)
-            wt_pred, wt_target = p > 0, t > 0
-            hd95_wt = compute_hd95(wt_pred, wt_target, self.spacing)
-            if not np.isinf(hd95_wt):
-                hd95_wt_list.append(hd95_wt)
-
-            # TC: tumor core (labels 1, 3)
-            tc_pred = (p == 1) | (p == 3)
-            tc_target = (t == 1) | (t == 3)
-            hd95_tc = compute_hd95(tc_pred, tc_target, self.spacing)
-            if not np.isinf(hd95_tc):
-                hd95_tc_list.append(hd95_tc)
-
-            # ET: enhancing tumor (label 3)
-            et_pred, et_target = p == 3, t == 3
-            hd95_et = compute_hd95(et_pred, et_target, self.spacing)
-            if not np.isinf(hd95_et):
-                hd95_et_list.append(hd95_et)
-
-        hd95_wt = np.mean(hd95_wt_list) if hd95_wt_list else float("inf")
-        hd95_tc = np.mean(hd95_tc_list) if hd95_tc_list else float("inf")
-        hd95_et = np.mean(hd95_et_list) if hd95_et_list else float("inf")
-
-        valid = [v for v in [hd95_wt, hd95_tc, hd95_et] if not np.isinf(v)]
-        hd95_mean = np.mean(valid) if valid else float("inf")
-
-        return {
-            "hd95_wt": float(hd95_wt),
-            "hd95_tc": float(hd95_tc),
-            "hd95_et": float(hd95_et),
-            "hd95_mean": float(hd95_mean),
-        }
+    return float("inf")

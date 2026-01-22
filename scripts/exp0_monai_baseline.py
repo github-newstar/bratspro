@@ -2,7 +2,15 @@
 """
 Exp0: MONAI SegResNet Baseline Training Script
 
-工业界标准baseline，使用MONAI库的SegResNet作为参考模型。
+工业界标准baseline，使用MONAI库的SegResNet和CacheDataset。
+基于重构后的MONAI transforms管道，遵循MONAI最佳实践。
+
+关键特性:
+- MONAI CacheDataset: 预加载和缓存数据，加速训练约10倍
+- MONAI字典式Transforms: 标准化的数据处理管道
+- sliding_window_inference: 验证时使用滑动窗口推理
+- Multi-channel输出 (Sigmoid): WT/TC/ET三通道独立预测
+
 预期参数量: ~2-3M
 预期Dice: 0.80-0.85
 
@@ -20,16 +28,17 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 
 import pytorch_lightning as L
 import torch
-from torch.utils.data import DataLoader
+from monai.data.dataloader import DataLoader
+from monai.data.dataset import CacheDataset
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
+from pytorch_lightning.loggers import TensorBoardLogger
 
-from src.data.dataset import BraTS2023Dataset
-from src.data.transforms import get_train_transforms
+from src.data.dataset import get_brats_file_list
+from src.data.monai_transforms import get_train_transforms, get_val_transforms
 from src.models.baseline_monai import MonaiSegResNet
 from src.training.trainer import UNet3DLightningModule
 
@@ -59,6 +68,18 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=128,
         help="3D patch大小",
+    )
+    parser.add_argument(
+        "--cache_rate",
+        type=float,
+        default=1.0,
+        help="CacheDataset缓存比例 (1.0=100%%缓存, 0.5=50%%缓存)",
+    )
+    parser.add_argument(
+        "--num_samples",
+        type=int,
+        default=1,
+        help="每个样本提取的patch数量",
     )
 
     # 训练参数
@@ -93,6 +114,20 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=16,
         help="SegResNet初始滤波器数",
+    )
+
+    # 推理参数
+    parser.add_argument(
+        "--sw_batch_size",
+        type=int,
+        default=4,
+        help="滑动窗口推理的批次大小",
+    )
+    parser.add_argument(
+        "--sw_overlap",
+        type=float,
+        default=0.5,
+        help="滑动窗口重叠比例",
     )
 
     # 输出参数
@@ -133,106 +168,142 @@ def main() -> None:
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
 
+    patch_size = (args.patch_size, args.patch_size, args.patch_size)
+
     print("=" * 70)
-    print("Exp0: MONAI SegResNet Baseline")
+    print("Exp0: MONAI SegResNet Baseline (Refactored)")
     print("=" * 70)
-    print(f"\n📊 实验配置:")
+    print("\n📊 实验配置:")
     print(f"  数据子集: {args.data_subset * 100:.0f}%")
     print(f"  最大轮数: {args.max_epochs}")
     print(f"  批次大小: {args.batch_size}")
     print(f"  学习率: {args.learning_rate}")
     print(f"  Patch大小: {args.patch_size}")
     print(f"  初始滤波器: {args.init_filters}")
+    print(f"  缓存比例: {args.cache_rate * 100:.0f}%")
+    print(f"  每样本Patch数: {args.num_samples}")
     print(f"\n📁 输出目录: {exp_dir}")
 
     # ==================== 创建模型 ====================
-    print(f"\n🔧 创建 MONAI SegResNet 模型...")
-    # 输出4个通道: 0=背景, 1=WT, 2=TC, 3=ET
+    print("\n🔧 创建 MONAI SegResNet 模型...")
+    # 输出3个通道 (Sigmoid): Channel 0=WT, 1=TC, 2=ET
     model = MonaiSegResNet(
         in_channels=4,
-        out_channels=4,
+        out_channels=3,
         init_filters=args.init_filters,
     )
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"  参数量: {num_params:,} ({num_params / 1e6:.2f}M)")
 
-    # ==================== 创建数据加载器 ====================
-    print(f"\n📦 加载数据集...")
-    train_dataset = BraTS2023Dataset(
+    # ==================== 准备数据 (MONAI CacheDataset) ====================
+    print("\n📦 准备数据集 (MONAI CacheDataset)...")
+
+    # 获取训练和验证文件列表
+    train_files = get_brats_file_list(
         root_dir=args.data_root,
         split="train",
-        transform=get_train_transforms(p=0.5),
-        patch_size=args.patch_size,
+        train_ratio=0.8,
+        seed=args.seed,
+    )
+    val_files = get_brats_file_list(
+        root_dir=args.data_root,
+        split="val",
+        train_ratio=0.8,
+        seed=args.seed,
     )
 
     # 应用数据子集
     if args.data_subset < 1.0:
-        subset_size = int(len(train_dataset) * args.data_subset)
-        import torch.utils.data as data
+        train_subset_size = max(1, int(len(train_files) * args.data_subset))
+        val_subset_size = max(1, int(len(val_files) * args.data_subset))
+        train_files = train_files[:train_subset_size]
+        val_files = val_files[:val_subset_size]
+        print(f"  使用子集: 训练{train_subset_size}, 验证{val_subset_size}")
 
-        train_dataset, _ = data.random_split(
-            train_dataset,
-            [subset_size, len(train_dataset) - subset_size],
-            generator=torch.Generator().manual_seed(args.seed),
-        )
-        print(f"  使用子集: {subset_size}/{len(train_dataset)} 样本")
-    else:
-        print(f"  完整数据集: {len(train_dataset)} 样本")
+    print(f"  训练集: {len(train_files)} 样本")
+    print(f"  验证集: {len(val_files)} 样本")
 
+    # 创建MONAI字典式transforms
+    train_transforms = get_train_transforms(
+        patch_size=patch_size,
+        num_samples=args.num_samples,
+        use_multi_channel=True,
+    )
+    val_transforms = get_val_transforms(use_multi_channel=True)
+
+    # 创建CacheDataset (预加载和缓存数据)
+    print(f"\n⏳ 缓存训练数据 (cache_rate={args.cache_rate})...")
+    train_ds = CacheDataset(
+        data=train_files,
+        transform=train_transforms,
+        cache_rate=args.cache_rate,
+        num_workers=args.num_workers if args.num_workers > 0 else 4,
+    )
+
+    print(f"⏳ 缓存验证数据 (cache_rate={args.cache_rate})...")
+    val_ds = CacheDataset(
+        data=val_files,
+        transform=val_transforms,
+        cache_rate=args.cache_rate,
+        num_workers=args.num_workers if args.num_workers > 0 else 4,
+    )
+
+    # 创建DataLoader
     train_loader = DataLoader(
-        train_dataset,
+        train_ds,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
-        pin_memory=True,  # GPU加速
-        persistent_workers=True if args.num_workers > 0 else False,
-        prefetch_factor=2,
-        drop_last=True,
+        pin_memory=True,
+        persistent_workers=args.num_workers > 0,
     )
 
-    # 创建验证集 (使用训练集的20%作为验证集)
-    val_size = min(int(len(train_dataset) * 0.2), 50)
-    import torch.utils.data as data
-
-    _, val_dataset = data.random_split(
-        train_dataset,
-        [len(train_dataset) - val_size, val_size],
-        generator=torch.Generator().manual_seed(args.seed),
-    )
     val_loader = DataLoader(
-        val_dataset,
-        batch_size=args.batch_size,
+        val_ds,
+        batch_size=1,  # 验证时使用batch_size=1配合sliding_window
         shuffle=False,
         num_workers=args.num_workers,
         pin_memory=True,
-        persistent_workers=True if args.num_workers > 0 else False,
-        prefetch_factor=2,
+        persistent_workers=args.num_workers > 0,
     )
-    print(f"  验证集: {len(val_dataset)} 样本")
+
+    print(f"  训练DataLoader: {len(train_loader)} batches")
+    print(f"  验证DataLoader: {len(val_loader)} batches")
 
     # ==================== 创建Lightning模块 ====================
-    print(f"\n⚡ 创建 Lightning 训练器...")
+    print("\n⚡ 创建 Lightning 训练器...")
     lightning_module = UNet3DLightningModule(
         model=model,
         learning_rate=args.learning_rate,
         optimizer="AdamW",
         weight_decay=1e-5,
         dice_weight=1.0,
-        ce_weight=0.5,
+        ce_weight=1.0,
         checkpoint_dir=str(checkpoint_dir),
         scheduler_patience=10,
+        sigmoid=True,  # 使用Sigmoid/Multi-label模式
+        use_sliding_window=True,  # 验证时使用滑动窗口推理
+        sw_roi_size=patch_size,
+        sw_batch_size=args.sw_batch_size,
+        sw_overlap=args.sw_overlap,
     )
 
     # ==================== 设置训练器 ====================
     # 自动检测设备
-    accelerator = "gpu" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    if torch.cuda.is_available():
+        accelerator = "gpu"
+    elif torch.backends.mps.is_available():
+        accelerator = "mps"
+    else:
+        accelerator = "cpu"
     devices = 1
 
     print(f"\n🚀 开始训练:")
     print(f"  设备: {accelerator.upper()}")
     print(f"  最大轮数: {args.max_epochs}")
     print(f"  早停策略: val_dice_mean, patience=20")
+    print(f"  滑动窗口: roi={patch_size}, overlap={args.sw_overlap}")
     print()
 
     # 早停回调
@@ -241,7 +312,7 @@ def main() -> None:
         patience=20,
         mode="max",
         verbose=True,
-        min_delta=0.001,  # 改进小于0.001不计入
+        min_delta=0.001,
     )
 
     # 模型检查点回调
@@ -254,15 +325,23 @@ def main() -> None:
         save_last=True,
     )
 
+    # 根据设备选择精度
+    if accelerator == "gpu":
+        precision = "bf16-mixed"
+    elif accelerator == "mps":
+        precision = "16-mixed"
+    else:
+        precision = 32
+
     trainer = L.Trainer(
         max_epochs=args.max_epochs,
         accelerator=accelerator,
         devices=devices,
-        precision="bf16-mixed" if accelerator == "gpu" else ("16-mixed" if accelerator == "mps" else 32),
+        precision=precision,
         log_every_n_steps=10,
         val_check_interval=1.0,  # 每个epoch验证一次
         default_root_dir=str(exp_dir),
-        logger=L.loggers.TensorBoardLogger(save_dir=str(log_dir), name=""),
+        logger=TensorBoardLogger(save_dir=str(log_dir), name=""),
         enable_progress_bar=True,
         enable_model_summary=True,
         callbacks=[early_stop, checkpoint_callback],

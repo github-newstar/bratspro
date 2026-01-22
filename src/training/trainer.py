@@ -6,19 +6,16 @@ from typing import Any, cast
 import pytorch_lightning as L
 import torch
 import torch.nn as nn
+from monai.inferers.utils import sliding_window_inference
 
 from src.metrics.dice import DiceMetrics
 from src.metrics.hausdorff import HD95Metrics
-from src.training.losses import combined_loss
+from src.training.losses import combined_loss, get_dice_ce_loss
 from src.utils.checkpoint import save_checkpoint, save_best_model
 
 
 class UNet3DLightningModule(L.LightningModule):
-    """
-    PyTorch Lightning module for 3D U-Net training.
-
-    Handles training loop, validation, checkpointing, and logging.
-    """
+    """PyTorch Lightning module for 3D U-Net training with MONAI integration."""
 
     def __init__(
         self,
@@ -30,20 +27,12 @@ class UNet3DLightningModule(L.LightningModule):
         ce_weight: float = 0.5,
         checkpoint_dir: str = "experiments/checkpoints",
         scheduler_patience: int = 3,
+        sigmoid: bool = False,
+        use_sliding_window: bool = True,
+        sw_roi_size: tuple[int, int, int] = (128, 128, 128),
+        sw_batch_size: int = 4,
+        sw_overlap: float = 0.5,
     ) -> None:
-        """
-        Initialize Lightning module.
-
-        Args:
-            model: 3D U-Net model
-            learning_rate: Initial learning rate
-            optimizer: Optimizer name ('Adam' or 'AdamW')
-            weight_decay: Weight decay for optimizer
-            dice_weight: Weight for Dice loss component
-            ce_weight: Weight for CE loss component
-            checkpoint_dir: Directory to save checkpoints
-            scheduler_patience: Patience for ReduceLROnPlateau
-        """
         super().__init__()
         self.save_hyperparameters(ignore=["model", "metrics"])
 
@@ -55,44 +44,37 @@ class UNet3DLightningModule(L.LightningModule):
         self.ce_weight = ce_weight
         self.checkpoint_dir = Path(checkpoint_dir)
         self.scheduler_patience = scheduler_patience
+        self.sigmoid = sigmoid
 
-        # Metrics
+        self.use_sliding_window = use_sliding_window
+        self.sw_roi_size = sw_roi_size
+        self.sw_batch_size = sw_batch_size
+        self.sw_overlap = sw_overlap
+
         self.train_metrics = DiceMetrics()
         self.val_metrics = DiceMetrics()
         self.val_hd95_metrics = HD95Metrics(spacing=(1.0, 1.0, 1.0))
 
-        # Loss function
-        self.loss_fn = lambda pred, target: combined_loss(pred, target, dice_weight, ce_weight)
+        if sigmoid:
+            self.loss_fn = get_dice_ce_loss(
+                sigmoid=True, lambda_dice=dice_weight, lambda_ce=ce_weight
+            )
+        else:
+            self.loss_fn = lambda pred, target: combined_loss(
+                pred, target, dice_weight, ce_weight, sigmoid=False
+            )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass."""
         return self.model(x)
 
-    def training_step(
-        self,
-        batch: dict,
-        batch_idx: int,
-    ) -> torch.Tensor:
-        """
-        Training step.
-
-        Args:
-            batch: Batch dictionary with 'image' and 'label'
-            batch_idx: Batch index
-
-        Returns:
-            Loss tensor
-        """
+    def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
         images = batch["image"]
         labels = batch["label"]
 
-        # Forward pass
         logits = self(images)
-
-        # Compute loss
         loss = self.loss_fn(logits, labels)
 
-        # Log metrics
         self.log("train_loss", loss, prog_bar=True, on_step=True, on_epoch=True)
         self.log(
             "train_dice",
@@ -104,35 +86,27 @@ class UNet3DLightningModule(L.LightningModule):
 
         return loss
 
-    def validation_step(
-        self,
-        batch: dict,
-        batch_idx: int,
-    ) -> torch.Tensor:
-        """
-        Validation step.
-
-        Args:
-            batch: Batch dictionary with 'image' and 'label'
-            batch_idx: Batch index
-
-        Returns:
-            Loss tensor
-        """
+    def validation_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
         images = batch["image"]
         labels = batch["label"]
 
-        # Forward pass
-        logits = self(images)
+        if self.use_sliding_window:
+            logits_raw = sliding_window_inference(
+                inputs=images,
+                roi_size=self.sw_roi_size,
+                sw_batch_size=self.sw_batch_size,
+                predictor=self.model,
+                overlap=self.sw_overlap,
+            )
+            logits = cast(torch.Tensor, logits_raw)
+        else:
+            logits = self(images)
 
-        # Compute loss
         loss = self.loss_fn(logits, labels)
 
-        # Compute metrics
         metrics = self.val_metrics.compute_per_region_dice(logits, labels)
         hd95_metrics = self.val_hd95_metrics.compute_per_region_hd95(logits, labels)
 
-        # Log metrics
         self.log("val_loss", loss, prog_bar=True, on_step=False, on_epoch=True, sync_dist=True)
         self.log(
             "val_dice_wt",

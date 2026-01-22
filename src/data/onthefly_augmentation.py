@@ -1,5 +1,8 @@
 """On-the-fly data augmentation for brain tumor segmentation.
 
+DEPRECATED: This module is not compatible with MONAI CacheDataset pipeline.
+Use src/data/monai_transforms.py instead for MONAI-based augmentation.
+
 Based on BraTS 2025 Task 1 winning solution (arXiv:2509.24973).
 Implements dynamic augmentation during training without pre-generating data.
 """

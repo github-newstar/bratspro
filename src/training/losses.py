@@ -1,54 +1,100 @@
-"""Loss functions for 3D brain tumor segmentation."""
+"""Loss functions for 3D brain tumor segmentation using MONAI."""
+
+from __future__ import annotations
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from monai.losses.dice import DiceCELoss, DiceLoss
 
 
-def dice_loss(
-    pred: torch.Tensor,
-    target: torch.Tensor,
-    smooth: float = 1e-5,
-) -> torch.Tensor:
+def get_dice_ce_loss(
+    sigmoid: bool = True,
+    softmax: bool = False,
+    include_background: bool = False,
+    lambda_dice: float = 1.0,
+    lambda_ce: float = 1.0,
+) -> DiceCELoss:
     """
-    Compute Dice loss for multi-class segmentation.
+    Get MONAI DiceCELoss configured for BraTS segmentation.
 
     Args:
-        pred: Predicted logits (B, C, H, W, D)
-        target: Ground truth labels (B, H, W, D)
-        smooth: Smoothing factor
+        sigmoid: Use sigmoid activation (multi-label BraTS format)
+        softmax: Use softmax activation (mutually exclusive classes)
+        include_background: Include background class in loss
+        lambda_dice: Weight for Dice component
+        lambda_ce: Weight for CE component
 
     Returns:
-        Dice loss scalar tensor
+        Configured DiceCELoss instance
     """
-    # Apply softmax to get probabilities
-    pred_softmax = F.softmax(pred, dim=1)
+    return DiceCELoss(
+        include_background=include_background,
+        to_onehot_y=False,
+        sigmoid=sigmoid,
+        softmax=softmax,
+        squared_pred=True,
+        lambda_dice=lambda_dice,
+        lambda_ce=lambda_ce,
+        smooth_nr=0,
+        smooth_dr=1e-5,
+    )
 
+
+def get_dice_loss(sigmoid: bool = True, include_background: bool = False) -> DiceLoss:
+    """
+    Get MONAI DiceLoss configured for BraTS segmentation.
+
+    Args:
+        sigmoid: Use sigmoid activation (multi-label BraTS format)
+        include_background: Include background class in loss
+
+    Returns:
+        Configured DiceLoss instance
+    """
+    return DiceLoss(
+        include_background=include_background,
+        to_onehot_y=False,
+        sigmoid=sigmoid,
+        squared_pred=True,
+        smooth_nr=0,
+        smooth_dr=1e-5,
+    )
+
+
+# Legacy functions for backward compatibility
+
+
+def dice_loss_legacy(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    sigmoid: bool = False,
+    smooth: float = 1e-5,
+    start_idx: int = 1,
+) -> torch.Tensor:
+    """Legacy dice loss - use get_dice_loss() instead."""
+    if sigmoid:
+        pred_act = torch.sigmoid(pred)
+        intersection = (pred_act * target).sum(dim=(2, 3, 4))
+        union = pred_act.sum(dim=(2, 3, 4)) + target.sum(dim=(2, 3, 4))
+        dice_score = (2.0 * intersection + smooth) / (union + smooth)
+        return 1.0 - dice_score.mean()
+
+    pred_softmax = F.softmax(pred, dim=1)
     batch_size = pred.shape[0]
     num_classes = pred.shape[1]
     dice_sum = 0.0
 
-    # Compute Dice for each foreground class (excluding background)
-    for class_idx in range(1, num_classes):
-        # Convert to binary for current class
+    for class_idx in range(start_idx, num_classes):
         pred_class = pred_softmax[:, class_idx, ...].contiguous().view(batch_size, -1)
         target_class = (target == class_idx).float().view(batch_size, -1)
-
-        # Compute Dice
         intersection = (pred_class * target_class).sum(dim=1)
         union = pred_class.sum(dim=1) + target_class.sum(dim=1)
-
-        # Dice loss for this class
         dice_class = (2.0 * intersection + smooth) / (union + smooth)
         dice_sum += dice_class.mean()
 
-    # Average Dice over all foreground classes
-    num_foreground_classes = num_classes - 1
-    mean_dice = dice_sum / num_foreground_classes
-
-    # Dice loss
-    loss = 1.0 - mean_dice
-    return loss
+    num_foreground_classes = num_classes - start_idx
+    mean_dice = dice_sum / max(num_foreground_classes, 1)
+    return torch.tensor(1.0) - mean_dice
 
 
 def ce_loss(
@@ -56,48 +102,25 @@ def ce_loss(
     target: torch.Tensor,
     class_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """
-    Compute cross-entropy loss for multi-class segmentation.
-
-    Args:
-        pred: Predicted logits (B, C, H, W, D)
-        target: Ground truth labels (B, H, W, D)
-        class_weights: Optional weights for each class
-
-    Returns:
-        CE loss scalar tensor
-    """
-    # PyTorch's cross_entropy expects (N, C) for input and (N,) for target
-    # Reshape pred from (B, C, H, W, D) to (B*H*W*D, C)
-    # Reshape target from (B, H, W, D) to (B*H*W*D,)
+    """Legacy CE loss - use get_dice_ce_loss() instead."""
     pred_flat = pred.permute(0, 2, 3, 4, 1).contiguous().view(-1, pred.shape[1])
     target_flat = target.view(-1)
-
-    # Compute cross-entropy loss
-    loss = F.cross_entropy(pred_flat, target_flat, weight=class_weights)
-
-    return loss
+    return F.cross_entropy(pred_flat, target_flat, weight=class_weights)
 
 
 def combined_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
     dice_weight: float = 1.0,
-    ce_weight: float = 0.5,
+    ce_weight: float = 1.0,
+    sigmoid: bool = False,
 ) -> torch.Tensor:
-    """
-    Combined Dice and cross-entropy loss.
+    """Legacy combined loss - use get_dice_ce_loss() instead."""
+    d_loss = dice_loss_legacy(pred, target, sigmoid=sigmoid)
 
-    Args:
-        pred: Predicted logits (B, C, H, W, D)
-        target: Ground truth labels (B, H, W, D)
-        dice_weight: Weight for Dice loss component
-        ce_weight: Weight for CE loss component
-
-    Returns:
-        Combined loss scalar tensor
-    """
-    d_loss = dice_loss(pred, target)
-    c_loss = ce_loss(pred, target)
+    if sigmoid:
+        c_loss = F.binary_cross_entropy_with_logits(pred, target.float())
+    else:
+        c_loss = ce_loss(pred, target)
 
     return dice_weight * d_loss + ce_weight * c_loss

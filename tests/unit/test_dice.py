@@ -114,10 +114,11 @@ class TestFunctionalInterface:
 
     def test_dice_loss_function(self):
         """Test dice_loss functional interface."""
-        # Batch=1, Classes=4, Spatial=2x2x2
+        # Batch=1, Spatial=2x2x2
         pred = torch.randn(1, 4, 2, 2, 2)
-        target = torch.tensor([[[0, 0], [1, 1]], [[0, 1], [1, 0]]])
-
+        # Target must be (B, H, W, D)
+        target = torch.tensor([[ [[0, 0], [1, 1]], [[0, 1], [1, 0]] ]])
+    
         loss = dice_loss(pred, target)
 
         assert isinstance(loss, torch.Tensor)

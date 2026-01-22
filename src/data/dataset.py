@@ -2,6 +2,22 @@
 BraTS Dataset Loading and Preprocessing for 3D Brain Tumor Segmentation
 
 Supports BraTS 2023 GLI Challenge dataset format with 4-modal MRI images.
+
+This module provides two approaches for data loading:
+1. Legacy BraTS2023Dataset - Custom dataset with manual loading
+2. MONAI-compatible functions - For use with CacheDataset (recommended)
+
+MONAI Usage Example:
+    from monai.data import CacheDataset
+    from src.data.dataset import get_brats_file_list
+    from src.data.monai_transforms import get_train_transforms
+
+    train_files = get_brats_file_list(root_dir, split="train")
+    train_ds = CacheDataset(
+        data=train_files,
+        transform=get_train_transforms(),
+        cache_rate=1.0,
+    )
 """
 
 from __future__ import annotations
@@ -20,9 +36,136 @@ if TYPE_CHECKING:
 
 
 class SampleDict(TypedDict):
+    """Legacy sample dict format."""
+
     patient_id: str
     modalities: dict[str, str]
     seg: str
+
+
+class MONAIFileDict(TypedDict):
+    """MONAI-compatible file dictionary: image paths list + label path."""
+
+    image: list[str]
+    label: str
+    patient_id: str
+
+
+MODALITIES = ["t1n", "t1c", "t2w", "t2f"]
+
+
+def get_brats_file_list(
+    root_dir: str | Path,
+    split: str = "train",
+    train_ratio: float = 0.8,
+    seed: int = 42,
+) -> list[MONAIFileDict]:
+    """
+    Get list of BraTS file dictionaries for MONAI CacheDataset.
+
+    This function returns data in MONAI's expected format:
+    - image: list of file paths for all modalities
+    - label: segmentation file path
+
+    Args:
+        root_dir: Root directory containing BraTS data
+        split: 'train' or 'val'
+        train_ratio: Ratio of data for training (default 0.8)
+        seed: Random seed for reproducible splitting
+
+    Returns:
+        List of dictionaries with 'image', 'label', and 'patient_id' keys
+
+    Example:
+        >>> files = get_brats_file_list("/data/BraTS2023", split="train")
+        >>> files[0]
+        {
+            'image': ['/data/.../t1n.nii.gz', '/data/.../t1c.nii.gz', ...],
+            'label': '/data/.../seg.nii.gz',
+            'patient_id': 'BraTS-GLI-00001-000'
+        }
+    """
+    root_dir = Path(root_dir)
+    all_samples = _find_all_samples(root_dir)
+
+    rng = np.random.default_rng(seed)
+    indices = rng.permutation(len(all_samples))
+    split_idx = int(len(indices) * train_ratio)
+
+    if split == "train":
+        selected_indices = indices[:split_idx]
+    else:
+        selected_indices = indices[split_idx:]
+
+    file_list = []
+    for idx in selected_indices:
+        sample = all_samples[idx]
+        image_paths = [sample["modalities"][mod] for mod in MODALITIES]
+        file_list.append(
+            {
+                "image": image_paths,
+                "label": sample["seg"],
+                "patient_id": sample["patient_id"],
+            }
+        )
+
+    print(f"Found {len(file_list)} samples for {split} split")
+    return file_list
+
+
+def _find_all_samples(root_dir: Path) -> list[SampleDict]:
+    """
+    Find all valid samples in the dataset directory.
+
+    Args:
+        root_dir: Root directory containing patient folders
+
+    Returns:
+        List of sample dictionaries containing modality paths
+    """
+    samples = []
+
+    for patient_dir in sorted(root_dir.iterdir()):
+        if not patient_dir.is_dir():
+            continue
+
+        patient_id = patient_dir.name
+        modality_files = {}
+        seg_file = None
+
+        for modality in MODALITIES:
+            pattern = f"{patient_id}-{modality}.nii.gz"
+            modality_path = patient_dir / pattern
+
+            if modality_path.exists():
+                modality_files[modality] = str(modality_path)
+            else:
+                alt_pattern = f"{patient_id}_{modality}.nii.gz"
+                alt_path = patient_dir / alt_pattern
+                if alt_path.exists():
+                    modality_files[modality] = str(alt_path)
+
+        seg_patterns = [
+            f"{patient_id}-seg.nii.gz",
+            f"{patient_id}_seg.nii.gz",
+        ]
+
+        for seg_pattern in seg_patterns:
+            seg_path = patient_dir / seg_pattern
+            if seg_path.exists():
+                seg_file = str(seg_path)
+                break
+
+        if len(modality_files) == 4 and seg_file is not None:
+            samples.append(
+                {
+                    "patient_id": patient_id,
+                    "modalities": modality_files,
+                    "seg": seg_file,
+                }
+            )
+
+    return samples
 
 
 class BraTS2023Dataset(Dataset):
