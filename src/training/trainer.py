@@ -86,7 +86,7 @@ class UNet3DLightningModule(L.LightningModule):
 
         return loss
 
-    def validation_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
+    def validation_step(self, batch: dict, batch_idx: int) -> None:
         images = batch["image"]
         labels = batch["label"]
 
@@ -102,12 +102,12 @@ class UNet3DLightningModule(L.LightningModule):
         else:
             logits = self(images)
 
-        loss = self.loss_fn(logits, labels)
+        # 注意: 验证时不计算loss，因为验证集使用single-channel label
+        # 而训练集使用multi-channel label，loss函数期望格式一致
+        # 如果需要验证loss，应该创建单独的loss函数或统一label格式
 
         metrics = self.val_metrics.compute_per_region_dice(logits, labels)
         hd95_metrics = self.val_hd95_metrics.compute_per_region_hd95(logits, labels)
-
-        self.log("val_loss", loss, prog_bar=True, on_step=False, on_epoch=True, sync_dist=True)
         self.log(
             "val_dice_wt",
             metrics["dice_wt"],
@@ -174,8 +174,6 @@ class UNet3DLightningModule(L.LightningModule):
             on_epoch=True,
             sync_dist=True,
         )
-
-        return loss
 
     def on_validation_epoch_end(self) -> None:
         """Called at the end of validation epoch."""

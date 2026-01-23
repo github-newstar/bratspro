@@ -106,7 +106,7 @@ def parse_args() -> argparse.Namespace:
         "--num_workers",
         type=int,
         default=0,
-        help="数据加载线程数 (Mac建议0)",
+        help="数据加载线程数 (CacheDataset建议0-4)",
     )
 
     # 模型参数
@@ -231,7 +231,7 @@ def main() -> None:
         num_samples=args.num_samples,
         use_multi_channel=True,
     )
-    val_transforms = get_val_transforms(use_multi_channel=True)
+    val_transforms = get_val_transforms(use_multi_channel=False)
 
     # 创建CacheDataset (预加载和缓存数据)
     print(f"\n⏳ 缓存训练数据 (cache_rate={args.cache_rate})...")
