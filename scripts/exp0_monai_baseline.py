@@ -34,6 +34,7 @@ import pytorch_lightning as L
 import torch
 from monai.data.dataloader import DataLoader
 from monai.data.dataset import CacheDataset
+from monai.data.utils import pad_list_data_collate
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_lightning.loggers import TensorBoardLogger
 
@@ -250,6 +251,7 @@ def main() -> None:
     )
 
     # 创建DataLoader
+    # 使用特殊的collate函数处理num_samples > 1的情况
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
@@ -257,6 +259,7 @@ def main() -> None:
         num_workers=args.num_workers,
         pin_memory=True,
         persistent_workers=args.num_workers > 0,
+        collate_fn=pad_list_data_collate,  # 处理多样本列表
     )
 
     val_loader = DataLoader(

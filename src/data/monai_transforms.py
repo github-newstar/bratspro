@@ -149,6 +149,10 @@ def get_train_transforms(
 
     Returns:
         Composed transform pipeline
+
+    Note:
+        When num_samples > 1, RandCropByPosNegLabeld returns a list of dicts.
+        The DataLoader will handle batching these patches automatically.
     """
     transforms = [
         # Load NIfTI files
@@ -167,7 +171,11 @@ def get_train_transforms(
         ),
         # Intensity normalization (z-score, per channel, non-zero only)
         NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
-        # Random crop centered on foreground
+    ]
+
+    # Random crop centered on foreground
+    # IMPORTANT: This must be after normalization but before multi-channel conversion
+    transforms.append(
         RandCropByPosNegLabeld(
             keys=["image", "label"],
             label_key="label",
@@ -177,8 +185,11 @@ def get_train_transforms(
             num_samples=num_samples,
             image_key="image",
             image_threshold=0,
-        ),
-        # Data augmentation
+        )
+    )
+
+    # Data augmentation (applied to each cropped patch)
+    transforms.extend([
         RandFlipd(keys=["image", "label"], spatial_axis=[0], prob=0.5),
         RandFlipd(keys=["image", "label"], spatial_axis=[1], prob=0.5),
         RandFlipd(keys=["image", "label"], spatial_axis=[2], prob=0.5),
@@ -186,9 +197,10 @@ def get_train_transforms(
         # Intensity augmentation
         RandScaleIntensityd(keys="image", factors=0.1, prob=0.5),
         RandShiftIntensityd(keys="image", offsets=0.1, prob=0.5),
-    ]
+    ])
 
     # Add multi-channel conversion if using sigmoid output
+    # IMPORTANT: This must be AFTER RandCropByPosNegLabeld
     if use_multi_channel:
         transforms.append(ConvertToMultiChannelBasedOnBratsClassesd(keys="label"))
 
