@@ -77,6 +77,12 @@ def parse_args() -> argparse.Namespace:
         help="CacheDataset缓存比例 (1.0=100%%缓存, 0.5=50%%缓存)",
     )
     parser.add_argument(
+        "--val_cache_rate",
+        type=float,
+        default=None,
+        help="验证集缓存比例 (默认=cache_rate)",
+    )
+    parser.add_argument(
         "--num_samples",
         type=int,
         default=1,
@@ -126,6 +132,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="CacheDataset 缓存线程数 (缓存阶段，建议0避免transform竞争)",
+    )
+    parser.add_argument(
+        "--num_gpus",
+        type=int,
+        default=1,
+        help="使用的GPU数量 (1=单卡, 2=双卡DDP)",
     )
 
     # 模型参数
@@ -224,7 +236,7 @@ def main() -> None:
 
     # 创建输出目录
     exp_dir = Path(args.output_dir) / args.experiment_name
-    checkpoint_dir = exp_dir / "checkpoints"
+    checkpoint_dir = Path("/root/autodl-tmp") / args.experiment_name / "checkpoints"
     log_dir = exp_dir / "logs"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -304,11 +316,13 @@ def main() -> None:
         num_workers=args.cache_num_workers,  # 缓存阶段使用独立的多进程配置
     )
 
-    print(f"⏳ 缓存验证数据 (cache_rate=1.0, cache_num_workers={args.cache_num_workers})...")
+    # 验证集缓存率（默认与训练集相同）
+    val_cache_rate = args.val_cache_rate if args.val_cache_rate is not None else args.cache_rate
+    print(f"⏳ 缓存验证数据 (cache_rate={val_cache_rate}, cache_num_workers={args.cache_num_workers})...")
     val_ds = CacheDataset(
         data=val_files,
         transform=val_transforms,
-        cache_rate=1.0,  # 验证集100%缓存，避免每次验证重新transform
+        cache_rate=val_cache_rate,
         num_workers=args.cache_num_workers,  # 缓存阶段使用独立的多进程配置
     )
 
@@ -356,16 +370,26 @@ def main() -> None:
 
     # ==================== 设置训练器 ====================
     # 自动检测设备
-    if torch.cuda.is_available():
-        accelerator = "gpu"
+    num_gpus = args.num_gpus if torch.cuda.device_count() >= args.num_gpus else torch.cuda.device_count()
+    if num_gpus == 0:
+        accelerator = "cpu"
+        devices = 1
+        use_ddp = False
     elif torch.backends.mps.is_available():
         accelerator = "mps"
+        devices = 1
+        use_ddp = False
     else:
-        accelerator = "cpu"
-    devices = 1
+        accelerator = "gpu"
+        devices = num_gpus
+        use_ddp = num_gpus > 1
 
     print(f"\n🚀 开始训练:")
     print(f"  设备: {accelerator.upper()}")
+    print(f"  GPU数量: {devices} {'(DDP)' if use_ddp else '(单卡)'}")
+    print(f"  每GPU batch_size: {args.batch_size}")
+    if use_ddp:
+        print(f"  有效batch_size: {args.batch_size * devices} (DDP)")
     print(f"  最大轮数: {args.max_epochs}")
     print(f"  早停策略: val_dice_mean, patience=20")
     print(f"  滑动窗口: roi={patch_size}, overlap={args.sw_overlap}")
@@ -402,6 +426,7 @@ def main() -> None:
         max_epochs=args.max_epochs,
         accelerator=accelerator,
         devices=devices,
+        strategy="ddp" if use_ddp else None,  # 多GPU使用DDP
         precision=precision,
         log_every_n_steps=10,
         check_val_every_n_epoch=5,  # 每5个epoch验证一次，减少验证开销
