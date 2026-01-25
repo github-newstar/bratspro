@@ -163,12 +163,8 @@ def get_train_transforms(
         RemapBraTSLabelsd(keys=["label"]),
         # Standardize orientation
         Orientationd(keys=["image", "label"], axcodes="RAS"),
-        # Resample to isotropic spacing (optional, BraTS is usually 1mm)
-        Spacingd(
-            keys=["image", "label"],
-            pixdim=(1.0, 1.0, 1.0),
-            mode=("bilinear", "nearest"),
-        ),
+        # NOTE: Spacingd removed - BraTS2023 is already isotropic (1mm×1mm×1mm)
+        # This gives 10-50x speedup for non-cached data
         # Intensity normalization (z-score, per channel, non-zero only)
         NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
     ]
@@ -228,11 +224,7 @@ def get_val_transforms(use_multi_channel: bool = True) -> Compose:
         EnsureChannelFirstd(keys=["image", "label"]),
         RemapBraTSLabelsd(keys=["label"]),
         Orientationd(keys=["image", "label"], axcodes="RAS"),
-        Spacingd(
-            keys=["image", "label"],
-            pixdim=(1.0, 1.0, 1.0),
-            mode=("bilinear", "nearest"),
-        ),
+        # NOTE: Spacingd removed - BraTS2023 is already isotropic (1mm×1mm×1mm)
         NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
     ]
 

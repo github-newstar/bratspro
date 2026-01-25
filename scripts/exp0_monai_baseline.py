@@ -119,7 +119,13 @@ def parse_args() -> argparse.Namespace:
         "--num_workers",
         type=int,
         default=0,
-        help="数据加载线程数 (CacheDataset建议0-4)",
+        help="DataLoader 线程数 (训练阶段，建议0)",
+    )
+    parser.add_argument(
+        "--cache_num_workers",
+        type=int,
+        default=0,
+        help="CacheDataset 缓存线程数 (缓存阶段，建议0避免transform竞争)",
     )
 
     # 模型参数
@@ -290,20 +296,20 @@ def main() -> None:
     val_transforms = get_val_transforms(use_multi_channel=False)
 
     # 创建CacheDataset (预加载和缓存数据)
-    print(f"\n⏳ 缓存训练数据 (cache_rate={args.cache_rate})...")
+    print(f"\n⏳ 缓存训练数据 (cache_rate={args.cache_rate}, cache_num_workers={args.cache_num_workers})...")
     train_ds = CacheDataset(
         data=train_files,
         transform=train_transforms,
         cache_rate=args.cache_rate,
-        num_workers=args.num_workers if args.num_workers > 0 else 4,
+        num_workers=args.cache_num_workers,  # 缓存阶段使用独立的多进程配置
     )
 
-    print(f"⏳ 缓存验证数据 (cache_rate={args.cache_rate})...")
+    print(f"⏳ 缓存验证数据 (cache_rate=1.0, cache_num_workers={args.cache_num_workers})...")
     val_ds = CacheDataset(
         data=val_files,
         transform=val_transforms,
-        cache_rate=args.cache_rate,
-        num_workers=args.num_workers if args.num_workers > 0 else 4,
+        cache_rate=1.0,  # 验证集100%缓存，避免每次验证重新transform
+        num_workers=args.cache_num_workers,  # 缓存阶段使用独立的多进程配置
     )
 
     # 创建DataLoader
@@ -398,7 +404,7 @@ def main() -> None:
         devices=devices,
         precision=precision,
         log_every_n_steps=10,
-        val_check_interval=1.0,  # 每个epoch验证一次
+        check_val_every_n_epoch=5,  # 每5个epoch验证一次，减少验证开销
         default_root_dir=str(exp_dir),
         logger=TensorBoardLogger(save_dir=str(log_dir), name=""),
         enable_progress_bar=True,
