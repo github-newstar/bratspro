@@ -28,6 +28,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import resource
 from pathlib import Path
 
 import pytorch_lightning as L
@@ -198,6 +199,17 @@ def main() -> None:
     """主训练函数"""
     args = parse_args()
 
+    # ==================== 内存限制 ====================
+    # 限制进程最大使用 110GB 内存，防止 worker 被系统杀死
+    MAX_MEMORY_GB = 110
+    MAX_MEMORY_BYTES = MAX_MEMORY_GB * 1024 * 1024 * 1024
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
+        print(f"⚠️  内存限制已设置: 最大 {MAX_MEMORY_GB} GB")
+    except (ValueError, resource.error) as e:
+        print(f"⚠️  无法设置内存限制: {e}")
+        print("⚠️  继续训练但不限制内存...")
+
     # ==================== 配置 ====================
     L.seed_everything(args.seed)
     torch.manual_seed(args.seed)
@@ -307,13 +319,14 @@ def main() -> None:
 
     # 创建DataLoader
     # 使用特殊的collate函数处理num_samples > 1的情况
+    # 注意: persistent_workers=False 以防止worker内存泄漏
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
         pin_memory=True,
-        persistent_workers=args.num_workers > 0,
+        persistent_workers=False,  # 禁用persistent workers，防止内存累积
         collate_fn=pad_list_data_collate,  # 处理多样本列表
     )
 
@@ -323,7 +336,7 @@ def main() -> None:
         shuffle=False,
         num_workers=args.num_workers,
         pin_memory=True,
-        persistent_workers=args.num_workers > 0,
+        persistent_workers=False,  # 禁用persistent workers
     )
 
     print(f"  训练DataLoader: {len(train_loader)} batches")
