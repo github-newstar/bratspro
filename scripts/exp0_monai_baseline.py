@@ -2,11 +2,11 @@
 """
 Exp0: MONAI SegResNet Baseline Training Script
 
-工业界标准baseline，使用MONAI库的SegResNet和CacheDataset。
+工业界标准baseline，使用MONAI库的SegResNet和PersistentDataset。
 基于重构后的MONAI transforms管道，遵循MONAI最佳实践。
 
 关键特性:
-- MONAI CacheDataset: 预加载和缓存数据，加速训练约10倍
+- MONAI PersistentDataset: 硬盘缓存数据，避免内存溢出
 - MONAI字典式Transforms: 标准化的数据处理管道
 - sliding_window_inference: 验证时使用滑动窗口推理
 - Multi-channel输出 (Sigmoid): WT/TC/ET三通道独立预测
@@ -33,7 +33,7 @@ from pathlib import Path
 import pytorch_lightning as L
 import torch
 from monai.data.dataloader import DataLoader
-from monai.data.dataset import CacheDataset
+from monai.data.dataset import PersistentDataset
 from monai.data.utils import pad_list_data_collate
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_lightning.loggers import TensorBoardLogger
@@ -69,18 +69,6 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=128,
         help="3D patch大小",
-    )
-    parser.add_argument(
-        "--cache_rate",
-        type=float,
-        default=1.0,
-        help="CacheDataset缓存比例 (1.0=100%%缓存, 0.5=50%%缓存)",
-    )
-    parser.add_argument(
-        "--val_cache_rate",
-        type=float,
-        default=None,
-        help="验证集缓存比例 (默认=cache_rate)",
     )
     parser.add_argument(
         "--num_samples",
@@ -126,18 +114,6 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="DataLoader 线程数 (训练阶段，建议0)",
-    )
-    parser.add_argument(
-        "--cache_num_workers",
-        type=int,
-        default=0,
-        help="CacheDataset 缓存线程数 (缓存阶段，建议0避免transform竞争)",
-    )
-    parser.add_argument(
-        "--num_gpus",
-        type=int,
-        default=1,
-        help="使用的GPU数量 (1=单卡, 2=双卡DDP)",
     )
 
     # 模型参数
@@ -255,7 +231,6 @@ def main() -> None:
     print(f"  实际学习率: {adaptive_lr:.2e} (自动调整)")
     print(f"  Patch大小: {args.patch_size}")
     print(f"  初始滤波器: {args.init_filters}")
-    print(f"  缓存比例: {args.cache_rate * 100:.0f}%")
     print(f"  每样本Patch数: {args.num_samples}")
     print(f"\n📁 输出目录: {exp_dir}")
 
@@ -307,23 +282,27 @@ def main() -> None:
     )
     val_transforms = get_val_transforms(use_multi_channel=True)
 
-    # 创建CacheDataset (预加载和缓存数据)
-    print(f"\n⏳ 缓存训练数据 (cache_rate={args.cache_rate}, cache_num_workers={args.cache_num_workers})...")
-    train_ds = CacheDataset(
+    # 创建PersistentDataset (硬盘缓存)
+    cache_dir = Path("/root/autodl-tmp/data_set")
+    train_cache_dir = cache_dir / "train"
+    val_cache_dir = cache_dir / "val"
+    train_cache_dir.mkdir(parents=True, exist_ok=True)
+    val_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"\n⏳ 准备PersistentDataset (缓存到硬盘)...")
+    print(f"  训练缓存目录: {train_cache_dir}")
+    print(f"  验证缓存目录: {val_cache_dir}")
+
+    train_ds = PersistentDataset(
         data=train_files,
         transform=train_transforms,
-        cache_rate=args.cache_rate,
-        num_workers=args.cache_num_workers,  # 缓存阶段使用独立的多进程配置
+        cache_dir=str(train_cache_dir),
     )
 
-    # 验证集缓存率（默认与训练集相同）
-    val_cache_rate = args.val_cache_rate if args.val_cache_rate is not None else args.cache_rate
-    print(f"⏳ 缓存验证数据 (cache_rate={val_cache_rate}, cache_num_workers={args.cache_num_workers})...")
-    val_ds = CacheDataset(
+    val_ds = PersistentDataset(
         data=val_files,
         transform=val_transforms,
-        cache_rate=val_cache_rate,
-        num_workers=args.cache_num_workers,  # 缓存阶段使用独立的多进程配置
+        cache_dir=str(val_cache_dir),
     )
 
     # 创建DataLoader
@@ -370,26 +349,16 @@ def main() -> None:
 
     # ==================== 设置训练器 ====================
     # 自动检测设备
-    num_gpus = args.num_gpus if torch.cuda.device_count() >= args.num_gpus else torch.cuda.device_count()
-    if num_gpus == 0:
+    if torch.cuda.device_count() == 0:
         accelerator = "cpu"
-        devices = 1
-        use_ddp = False
     elif torch.backends.mps.is_available():
         accelerator = "mps"
-        devices = 1
-        use_ddp = False
     else:
         accelerator = "gpu"
-        devices = num_gpus
-        use_ddp = num_gpus > 1
 
     print(f"\n🚀 开始训练:")
     print(f"  设备: {accelerator.upper()}")
-    print(f"  GPU数量: {devices} {'(DDP)' if use_ddp else '(单卡)'}")
-    print(f"  每GPU batch_size: {args.batch_size}")
-    if use_ddp:
-        print(f"  有效batch_size: {args.batch_size * devices} (DDP)")
+    print(f"  Batch Size: {args.batch_size}")
     print(f"  最大轮数: {args.max_epochs}")
     print(f"  早停策略: val_dice_mean, patience=20")
     print(f"  滑动窗口: roi={patch_size}, overlap={args.sw_overlap}")
@@ -425,8 +394,7 @@ def main() -> None:
     trainer = L.Trainer(
         max_epochs=args.max_epochs,
         accelerator=accelerator,
-        devices=devices,
-        strategy="ddp" if use_ddp else None,  # 多GPU使用DDP
+        devices=1,
         precision=precision,
         log_every_n_steps=10,
         check_val_every_n_epoch=5,  # 每5个epoch验证一次，减少验证开销
