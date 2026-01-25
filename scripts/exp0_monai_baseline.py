@@ -293,7 +293,7 @@ def main() -> None:
         num_samples=args.num_samples,
         use_multi_channel=True,
     )
-    val_transforms = get_val_transforms(use_multi_channel=False)
+    val_transforms = get_val_transforms(use_multi_channel=True)
 
     # 创建CacheDataset (预加载和缓存数据)
     print(f"\n⏳ 缓存训练数据 (cache_rate={args.cache_rate}, cache_num_workers={args.cache_num_workers})...")

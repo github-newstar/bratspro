@@ -102,9 +102,9 @@ class UNet3DLightningModule(L.LightningModule):
         else:
             logits = self(images)
 
-        # 注意: 验证时不计算loss，因为验证集使用single-channel label
-        # 而训练集使用multi-channel label，loss函数期望格式一致
-        # 如果需要验证loss，应该创建单独的loss函数或统一label格式
+        # 注意: 验证时不计算loss
+        # 验证集和训练集现在都使用 multi-channel label (WT, TC, ET)
+        # 如果需要验证loss，可以直接使用相同的损失函数
 
         metrics = self.val_metrics.compute_per_region_dice(logits, labels)
         hd95_metrics = self.val_hd95_metrics.compute_per_region_hd95(logits, labels)
