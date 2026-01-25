@@ -97,10 +97,23 @@ def parse_args() -> argparse.Namespace:
         help="批次大小",
     )
     parser.add_argument(
-        "--learning_rate",
+        "--base_lr",
         type=float,
         default=1e-4,
-        help="初始学习率",
+        help="基础学习率 (对应batch_size=1,实际学习率会根据batch_size自动调整)",
+    )
+    parser.add_argument(
+        "--lr_scaling",
+        type=str,
+        default="sqrt",
+        choices=["linear", "sqrt", "none"],
+        help="学习率缩放策略: linear=线性缩放, sqrt=平方根缩放, none=不缩放",
+    )
+    parser.add_argument(
+        "--base_batch_size",
+        type=int,
+        default=1,
+        help="用于学习率缩放的基础批次大小",
     )
     parser.add_argument(
         "--num_workers",
@@ -154,6 +167,39 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def compute_adaptive_lr(base_lr: float, batch_size: int, base_batch_size: int,
+                        scaling: str) -> float:
+    """
+    根据批次大小自适应调整学习率
+
+    Args:
+        base_lr: 基础学习率
+        batch_size: 当前批次大小
+        base_batch_size: 基础批次大小
+        scaling: 缩放策略 ('linear', 'sqrt', 'none')
+
+    Returns:
+        调整后的学习率
+    """
+    if scaling == "none" or batch_size == base_batch_size:
+        return base_lr
+
+    scale_factor = batch_size / base_batch_size
+
+    if scaling == "linear":
+        # 线性缩放: lr = base_lr * (batch_size / base_batch_size)
+        # 适用于大规模分布式训练
+        adaptive_lr = base_lr * scale_factor
+    elif scaling == "sqrt":
+        # 平方根缩放: lr = base_lr * sqrt(batch_size / base_batch_size)
+        # 更稳定的缩放策略,推荐用于大多数场景
+        adaptive_lr = base_lr * (scale_factor ** 0.5)
+    else:
+        adaptive_lr = base_lr
+
+    return adaptive_lr
+
+
 def main() -> None:
     """主训练函数"""
     args = parse_args()
@@ -161,6 +207,14 @@ def main() -> None:
     # ==================== 配置 ====================
     L.seed_everything(args.seed)
     torch.manual_seed(args.seed)
+
+    # 自适应学习率计算
+    adaptive_lr = compute_adaptive_lr(
+        base_lr=args.base_lr,
+        batch_size=args.batch_size,
+        base_batch_size=args.base_batch_size,
+        scaling=args.lr_scaling,
+    )
 
     # 创建输出目录
     exp_dir = Path(args.output_dir) / args.experiment_name
@@ -178,7 +232,9 @@ def main() -> None:
     print(f"  数据子集: {args.data_subset * 100:.0f}%")
     print(f"  最大轮数: {args.max_epochs}")
     print(f"  批次大小: {args.batch_size}")
-    print(f"  学习率: {args.learning_rate}")
+    print(f"  基础学习率: {args.base_lr:.2e}")
+    print(f"  学习率缩放: {args.lr_scaling}")
+    print(f"  实际学习率: {adaptive_lr:.2e} (自动调整)")
     print(f"  Patch大小: {args.patch_size}")
     print(f"  初始滤波器: {args.init_filters}")
     print(f"  缓存比例: {args.cache_rate * 100:.0f}%")
@@ -278,7 +334,7 @@ def main() -> None:
     print("\n⚡ 创建 Lightning 训练器...")
     lightning_module = UNet3DLightningModule(
         model=model,
-        learning_rate=args.learning_rate,
+        learning_rate=adaptive_lr,  # 使用自适应学习率
         optimizer="AdamW",
         weight_decay=1e-5,
         dice_weight=1.0,
