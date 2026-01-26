@@ -36,7 +36,7 @@ import torch
 from monai.data.dataloader import DataLoader
 from monai.data.dataset import PersistentDataset
 from monai.data.utils import pad_list_data_collate
-from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint, TQDMProgressBar
 from pytorch_lightning.loggers import TensorBoardLogger
 
 from src.data.dataset import get_brats_file_list
@@ -450,18 +450,22 @@ def main() -> None:
     else:
         precision = 32
 
+    # 进度条优化：在日志文件中每 50 个 step 才打印一次，或者只在开始/结束打印
+    # 这能防止 local.log 产生数万行重复的进度条
+    progress_bar = TQDMProgressBar(refresh_rate=50)
+
     trainer = L.Trainer(
         max_epochs=args.max_epochs,
         accelerator=accelerator,
         devices=1,
         precision=precision,
-        log_every_n_steps=10,
-        check_val_every_n_epoch=5,  # 每5个epoch验证一次，减少验证开销
+        log_every_n_steps=50, # 减少日志记录频率，进一步精简 TB
+        check_val_every_n_epoch=args.check_val_every_n_epoch if hasattr(args, 'check_val_every_n_epoch') else 5,
         default_root_dir=str(exp_dir),
         logger=TensorBoardLogger(save_dir=str(log_dir), name=""),
         enable_progress_bar=True,
         enable_model_summary=True,
-        callbacks=[early_stop, checkpoint_callback],
+        callbacks=[early_stop, checkpoint_callback, progress_bar],
     )
 
     # ==================== 训练 ====================

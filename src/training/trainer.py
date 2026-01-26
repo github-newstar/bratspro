@@ -75,12 +75,12 @@ class UNet3DLightningModule(L.LightningModule):
         logits = self(images)
         loss = self.loss_fn(logits, labels)
 
-        self.log("train_loss", loss, prog_bar=True, on_step=True, on_epoch=True)
+        self.log("train_loss", loss, prog_bar=True, on_step=False, on_epoch=True)
         self.log(
             "train_dice",
             self.train_metrics.compute_per_region_dice(logits, labels)["dice_mean"],
             prog_bar=True,
-            on_step=True,
+            on_step=False,
             on_epoch=True,
         )
 
