@@ -113,8 +113,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--num_workers",
         type=int,
-        default=0,
-        help="DataLoader 线程数 (训练阶段，建议0)",
+        default=2, # 恢复到2个worker，利用并行加载
+        help="DataLoader 线程数 (默认2)",
     )
 
     # 模型参数
@@ -199,6 +199,16 @@ def main() -> None:
     """主训练函数"""
     args = parse_args()
 
+    # ==================== 多进程策略优化 ====================
+    # 解决 OOM 问题的核心：切换共享策略为 file_system
+    # 默认的 file_descriptor 策略在处理大 Tensor 时容易触发系统限制导致 crash
+    import torch.multiprocessing
+    try:
+        torch.multiprocessing.set_sharing_strategy('file_system')
+        print("✅ 已启用 file_system 共享策略，防止多进程 OOM")
+    except RuntimeError:
+        print("⚠️ 无法设置 sharing_strategy (可能系统不支持或已设置)")
+
     # ==================== 清理僵尸进程 ====================
     # 清理之前训练留下的孤儿worker进程，防止内存泄漏
     import subprocess
@@ -248,7 +258,7 @@ def main() -> None:
     # 创建输出目录
     exp_dir = Path(args.output_dir) / args.experiment_name
     checkpoint_dir = Path("/root/autodl-tmp") / args.experiment_name / "checkpoints"
-    log_dir = exp_dir / "logs"
+    log_dir = Path("/root/tf-logs") / args.experiment_name
     cache_dir = Path("/root/autodl-tmp/data_set")
     
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -358,19 +368,19 @@ def main() -> None:
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=True,  # 启用pinned memory加速数据传输到GPU
-        persistent_workers=False,  # 禁用persistent workers，防止内存累积
-        collate_fn=pad_list_data_collate,  # 处理多样本列表
+        num_workers=args.num_workers, # Restore use of args.num_workers
+        pin_memory=True, 
+        persistent_workers=False,
+        collate_fn=pad_list_data_collate,
     )
 
     val_loader = DataLoader(
         val_ds,
-        batch_size=1,  # 验证时使用batch_size=1，避免滑动窗口推理OOM
+        batch_size=1,
         shuffle=False,
-        num_workers=4,  # 验证时使用4个workers
-        pin_memory=True,  # 启用pinned memory
-        persistent_workers=False,  # 禁用persistent workers
+        num_workers=2,  # Use 2 workers for validation
+        pin_memory=True,
+        persistent_workers=False,
     )
 
     print(f"  训练DataLoader: {len(train_loader)} batches")
@@ -446,8 +456,7 @@ def main() -> None:
         devices=1,
         precision=precision,
         log_every_n_steps=10,
-        log_every_n_steps=10,
-        check_val_every_n_epoch=1,  # 每个epoch都验证，确保不错过最佳模型
+        check_val_every_n_epoch=5,  # 每5个epoch验证一次，减少验证开销
         default_root_dir=str(exp_dir),
         logger=TensorBoardLogger(save_dir=str(log_dir), name=""),
         enable_progress_bar=True,
