@@ -135,7 +135,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--sw_overlap",
         type=float,
-        default=0.5,
+        default=0.25, # 0.5 -> 0.25: 加速推理，训练监控不需要过高重叠率
         help="滑动窗口重叠比例",
     )
 
@@ -245,11 +245,15 @@ def main() -> None:
     )
 
     # 创建输出目录
+    # 创建输出目录
     exp_dir = Path(args.output_dir) / args.experiment_name
     checkpoint_dir = Path("/root/autodl-tmp") / args.experiment_name / "checkpoints"
     log_dir = exp_dir / "logs"
+    cache_dir = Path("/root/autodl-tmp/data_set")
+    
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
 
     patch_size = (args.patch_size, args.patch_size, args.patch_size)
 
@@ -304,6 +308,14 @@ def main() -> None:
         train_files = train_files[:train_subset_size]
         val_files = val_files[:val_subset_size]
         print(f"  使用子集: 训练{train_subset_size}, 验证{val_subset_size}")
+        
+    # --- Performance Optimization ---
+    # 限制验证集最大数量，防止训练过程中验证时间过长
+    # 训练中的验证主要是为了监控有没有过拟合，取前 40 个样本足够代表了
+    if len(val_files) > 40:
+        print(f"⚠️  优化性能: 验证集从 {len(val_files)} 截断到 40 个样本以加速训练监控")
+        val_files = val_files[:40]
+    # -------------------------------
 
     print(f"  训练集: {len(train_files)} 样本")
     print(f"  验证集: {len(val_files)} 样本")
@@ -317,7 +329,7 @@ def main() -> None:
     val_transforms = get_val_transforms(use_multi_channel=True)
 
     # 创建PersistentDataset (硬盘缓存)
-    cache_dir = Path("/root/autodl-tmp/data_set")
+    # 创建PersistentDataset (硬盘缓存)
     train_cache_dir = cache_dir / "train"
     val_cache_dir = cache_dir / "val"
     train_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -400,22 +412,23 @@ def main() -> None:
     print()
 
     # 早停回调 - 使用训练损失避免NaN问题
+    # 早停回调 - 监控验证集Dice
     early_stop = EarlyStopping(
-        monitor="train_loss_epoch",
+        monitor="val_dice_mean",
         patience=30,
-        mode="min",
+        mode="max",
         verbose=True,
         min_delta=0.001,
-        check_on_train_epoch_end=True,  # 在训练epoch结束时检查
+        check_finite=False, # 防止因为初期 Dice 为 NaN (现已修复为0.0) 而停止
     )
 
-    # 模型检查点回调 - 基于训练损失保存最佳模型
+    # 模型检查点回调 - 保存最佳验证集模型
     checkpoint_callback = ModelCheckpoint(
-        monitor="train_loss_epoch",
+        monitor="val_dice_mean",
         dirpath=str(checkpoint_dir),
-        filename="best_{epoch:03d}_{train_loss_epoch:.4f}",
+        filename="best_{epoch:03d}_{val_dice_mean:.4f}",
         save_top_k=3,
-        mode="min",
+        mode="max",
         save_last=True,
     )
 
@@ -433,7 +446,8 @@ def main() -> None:
         devices=1,
         precision=precision,
         log_every_n_steps=10,
-        check_val_every_n_epoch=5,  # 每5个epoch验证一次，减少验证开销
+        log_every_n_steps=10,
+        check_val_every_n_epoch=1,  # 每个epoch都验证，确保不错过最佳模型
         default_root_dir=str(exp_dir),
         logger=TensorBoardLogger(save_dir=str(log_dir), name=""),
         enable_progress_bar=True,

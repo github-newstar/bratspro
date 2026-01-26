@@ -110,6 +110,11 @@ class DiceMetrics:
                 include_background=True  # All channels are foreground regions
             )
             
+            # Handle NaNs in dice_scores: replace NaN with 0.0 (conservative) or 1.0
+            # Here we follow the logic: if metric is NaN, it's likely a bad prediction or empty-empty case handling issue
+            # reducing it to 0.0 ensures we don't crash and don't get falsely high scores
+            dice_scores = torch.nan_to_num(dice_scores, nan=0.0)
+            
             # dice_scores shape is (B, 3)
             dice_per_channel = dice_scores.mean(dim=0)
             
