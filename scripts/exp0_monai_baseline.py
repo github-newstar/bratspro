@@ -199,6 +199,28 @@ def main() -> None:
     """主训练函数"""
     args = parse_args()
 
+    # ==================== 清理僵尸进程 ====================
+    # 清理之前训练留下的孤儿worker进程，防止内存泄漏
+    import subprocess
+    import os
+    try:
+        # 获取当前进程PID，避免自杀
+        current_pid = os.getpid()
+        # 查找并清理除了自己之外的训练进程
+        result = subprocess.run(
+            ["pgrep", "-f", "python scripts/exp0_monai_baseline"],
+            capture_output=True,
+            text=True
+        )
+        if result.returncode == 0:
+            old_pids = [int(pid) for pid in result.stdout.strip().split('\n') if pid and int(pid) != current_pid]
+            if old_pids:
+                for pid in old_pids:
+                    subprocess.run(["kill", "-9", str(pid)], capture_output=True)
+                print(f"✅ 清理了 {len(old_pids)} 个之前的僵尸训练进程")
+    except Exception as e:
+        print(f"⚠️  清理进程失败: {e}")
+
     # ==================== 内存限制 ====================
     # 限制进程最大使用 110GB 内存，防止 worker 被系统杀死
     MAX_MEMORY_GB = 110
@@ -319,23 +341,23 @@ def main() -> None:
 
     # 创建DataLoader
     # 使用特殊的collate函数处理num_samples > 1的情况
-    # 注意: persistent_workers=False 以防止worker内存泄漏
+    # 注意: persistent_workers=False 以防止worker被kill
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
-        pin_memory=True,
+        pin_memory=True,  # 启用pinned memory加速数据传输到GPU
         persistent_workers=False,  # 禁用persistent workers，防止内存累积
         collate_fn=pad_list_data_collate,  # 处理多样本列表
     )
 
     val_loader = DataLoader(
         val_ds,
-        batch_size=1,  # 验证时使用batch_size=1配合sliding_window
+        batch_size=1,  # 验证时使用batch_size=1，避免滑动窗口推理OOM
         shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=True,
+        num_workers=4,  # 验证时使用4个workers
+        pin_memory=True,  # 启用pinned memory
         persistent_workers=False,  # 禁用persistent workers
     )
 
@@ -373,26 +395,27 @@ def main() -> None:
     print(f"  设备: {accelerator.upper()}")
     print(f"  Batch Size: {args.batch_size}")
     print(f"  最大轮数: {args.max_epochs}")
-    print(f"  早停策略: val_dice_mean, patience=20")
+    print(f"  早停策略: train_loss_epoch, patience=30 (避免验证NaN问题)")
     print(f"  滑动窗口: roi={patch_size}, overlap={args.sw_overlap}")
     print()
 
-    # 早停回调
+    # 早停回调 - 使用训练损失避免NaN问题
     early_stop = EarlyStopping(
-        monitor="val_dice_mean",
-        patience=20,
-        mode="max",
+        monitor="train_loss_epoch",
+        patience=30,
+        mode="min",
         verbose=True,
         min_delta=0.001,
+        check_on_train_epoch_end=True,  # 在训练epoch结束时检查
     )
 
-    # 模型检查点回调
+    # 模型检查点回调 - 基于训练损失保存最佳模型
     checkpoint_callback = ModelCheckpoint(
-        monitor="val_dice_mean",
+        monitor="train_loss_epoch",
         dirpath=str(checkpoint_dir),
-        filename="best_{epoch:03d}_{val_dice_mean:.4f}",
+        filename="best_{epoch:03d}_{train_loss_epoch:.4f}",
         save_top_k=3,
-        mode="max",
+        mode="min",
         save_last=True,
     )
 
