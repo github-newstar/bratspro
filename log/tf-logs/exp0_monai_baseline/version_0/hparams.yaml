@@ -1,0 +1,15 @@
+ce_weight: 1.0
+checkpoint_dir: /root/autodl-tmp/exp0_monai_baseline/checkpoints
+dice_weight: 1.0
+learning_rate: 0.0002
+optimizer: AdamW
+scheduler_patience: 10
+sigmoid: true
+sw_batch_size: 4
+sw_overlap: 0.25
+sw_roi_size: !!python/tuple
+- 128
+- 128
+- 128
+use_sliding_window: true
+weight_decay: 1.0e-05

@@ -34,7 +34,7 @@ from pathlib import Path
 import pytorch_lightning as L
 import torch
 from monai.data.dataloader import DataLoader
-from monai.data.dataset import PersistentDataset
+from monai.data.dataset import SmartCacheDataset
 from monai.data.utils import pad_list_data_collate
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint, TQDMProgressBar
 from pytorch_lightning.loggers import TensorBoardLogger
@@ -77,6 +77,18 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="每个样本提取的patch数量",
     )
+    parser.add_argument(
+        "--cache_rate",
+        type=float,
+        default=0.4,
+        help="SmartCacheDataset 缓存比例 (默认0.4，即缓存40%%数据到RAM)",
+    )
+    parser.add_argument(
+        "--replace_rate",
+        type=float,
+        default=0.2,
+        help="SmartCacheDataset 替换比例 (默认0.2，每轮替换20%%缓存)",
+    )
 
     # 训练参数
     parser.add_argument(
@@ -113,8 +125,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--num_workers",
         type=int,
-        default=2, # 恢复到2个worker，利用并行加载
-        help="DataLoader 线程数 (默认2)",
+        default=4, # SmartCache主要读RAM，IO压力小，可以开大Worker加速
+        help="DataLoader 线程数 (默认4)",
     )
 
     # 模型参数
@@ -338,27 +350,33 @@ def main() -> None:
     )
     val_transforms = get_val_transforms(use_multi_channel=True)
 
-    # 创建PersistentDataset (硬盘缓存)
-    # 创建PersistentDataset (硬盘缓存)
-    train_cache_dir = cache_dir / "train"
-    val_cache_dir = cache_dir / "val"
-    train_cache_dir.mkdir(parents=True, exist_ok=True)
-    val_cache_dir.mkdir(parents=True, exist_ok=True)
+    # 创建SmartCacheDataset (混合RAM缓存)
+    # 利用 120GB 内存优势，避免硬盘 I/O 瓶颈
+    # cache_rate=0.4: 缓存40%数据 (~500例) 约需 50-80GB RAM
+    # replace_rate=0.2: 每轮训练替换 20% 的缓存内容，保证覆盖率
+    
+    print(f"\n⏳ 准备SmartCacheDataset (RAM缓存模式)...")
+    print(f"  Cache Rate: {args.cache_rate} (目标缓存 {int(len(train_files) * args.cache_rate)} 样本)")
+    print(f"  Replace Rate: {args.replace_rate}")
 
-    print(f"\n⏳ 准备PersistentDataset (缓存到硬盘)...")
-    print(f"  训练缓存目录: {train_cache_dir}")
-    print(f"  验证缓存目录: {val_cache_dir}")
-
-    train_ds = PersistentDataset(
+    train_ds = SmartCacheDataset(
         data=train_files,
         transform=train_transforms,
-        cache_dir=str(train_cache_dir),
+        cache_rate=args.cache_rate,
+        replace_rate=args.replace_rate,
+        num_init_workers=args.num_workers, # 使用多线程初始化缓存(加速启动)
+        num_replace_workers=args.num_workers, # 使用多线程替换缓存
     )
 
-    val_ds = PersistentDataset(
+    # 验证集通常不需要 SmartCache (除非非常大)，普通 CacheDataset 或 ListDataset 即可
+    # 但为了简化，这里也可以用 Dataset (无缓存) 或者 CacheDataset (全缓存)
+    # 鉴于验证集已经截断到 40 个，全量缓存毫无压力
+    from monai.data.dataset import CacheDataset
+    val_ds = CacheDataset(
         data=val_files,
         transform=val_transforms,
-        cache_dir=str(val_cache_dir),
+        cache_rate=1.0, # 验证集全量缓存
+        num_workers=args.num_workers,
     )
 
     # 创建DataLoader
@@ -459,7 +477,7 @@ def main() -> None:
         accelerator=accelerator,
         devices=1,
         precision=precision,
-        log_every_n_steps=50, # 减少日志记录频率，进一步精简 TB
+        log_every_n_steps=50, # 减少日志记录频率，防止 TensorBoard 文件过大
         check_val_every_n_epoch=args.check_val_every_n_epoch if hasattr(args, 'check_val_every_n_epoch') else 5,
         default_root_dir=str(exp_dir),
         logger=TensorBoardLogger(save_dir=str(log_dir), name=""),
