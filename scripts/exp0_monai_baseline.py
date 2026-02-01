@@ -80,7 +80,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cache_rate",
         type=float,
-        default=0.4,
+        default=0.3,
         help="SmartCacheDataset 缓存比例 (默认0.4，即缓存40%%数据到RAM)",
     )
     parser.add_argument(
